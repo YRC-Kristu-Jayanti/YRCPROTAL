@@ -73,7 +73,7 @@ volunteersRouter.get(
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = await req.db.query(
       `SELECT v.id, v.user_id, v.full_name, v.registration_number, v.course,
-              v.email, v.mobile_number, v.gender, v.qr_token, v.account_status, v.registered_at,
+              v.email, v.mobile_number, v.gender, v.blood_group, v.blood_connect_contact_consent, v.qr_token, v.account_status, v.registered_at,
               d.id AS department_id, d.code AS department_code, d.name AS department_name,
               ab.id AS batch_id, ab.batch_code, ab.name AS batch_name,
               s.id AS semester_id, s.semester_number, s.label AS semester_label,
@@ -91,6 +91,63 @@ volunteersRouter.get(
     );
 
     res.json({ success: true, data: rows.rows });
+  }),
+);
+
+
+ // Blood Connect exposes contact details only for students who explicitly opted in.
+volunteersRouter.get(
+  '/blood-connect',
+  requireAnyPermission([PERMISSIONS.VOLUNTEERS_VIEW_ALL, PERMISSIONS.VOLUNTEERS_VIEW_DEPT]),
+  asyncHandler(async (req, res) => {
+    const user = req.authUser!;
+    const params: unknown[] = [];
+    const where: string[] = [
+      "v.account_status = 'ACTIVE'",
+      'v.blood_connect_contact_consent = TRUE',
+    ];
+    if (!isSuperAdmin(user)) {
+      if (user.departmentIds.length === 0) return res.json({ success: true, data: [] });
+      params.push(user.departmentIds);
+      where.push(`v.department_id = ANY($${params.length}::uuid[])`);
+    }
+    const search = String(req.query.search ?? '').trim();
+    if (search) {
+      params.push(`%${search}%`);
+      where.push(`(v.full_name ILIKE $${params.length} OR v.registration_number ILIKE $${params.length} OR v.mobile_number ILIKE $${params.length} OR v.department_id IN (SELECT id FROM departments WHERE name ILIKE $${params.length}))`);
+    }
+    const bloodGroup = String(req.query.bloodGroup ?? '').trim();
+    if (bloodGroup && bloodGroup !== 'ALL') {
+      if (bloodGroup === 'UNKNOWN') where.push("(v.blood_group IS NULL OR v.blood_group = 'UNKNOWN')");
+      else {
+        params.push(bloodGroup);
+        where.push(`v.blood_group = $${params.length}`);
+      }
+    }
+    const departmentId = String(req.query.departmentId ?? '').trim();
+    if (departmentId) {
+      if (!isSuperAdmin(user)) assertDepartmentAccess(user, departmentId);
+      params.push(departmentId);
+      where.push(`v.department_id = $${params.length}`);
+    }
+    const batchId = String(req.query.batchId ?? '').trim();
+    if (batchId) {
+      params.push(batchId);
+      where.push(`v.batch_id = $${params.length}`);
+    }
+    const result = await req.db.query(
+      `SELECT v.id, v.full_name, v.registration_number, v.mobile_number,
+              v.blood_group, d.name AS department_name, d.code AS department_code,
+              ab.name AS batch_name, s.label AS semester_label
+       FROM volunteers v
+       JOIN departments d ON d.id = v.department_id
+       JOIN academic_batches ab ON ab.id = v.batch_id
+       JOIN semesters s ON s.id = v.current_semester_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY v.full_name ASC`,
+      params,
+    );
+    res.json({ success: true, data: result.rows });
   }),
 );
 
@@ -130,7 +187,7 @@ volunteersRouter.get(
     const pending = await req.db.query(
       `SELECT a.id, a.full_name, a.date_of_birth, a.gender, a.registration_number,
               a.department_id, a.course, a.batch_id, a.batch_semester_id, a.email,
-              a.mobile_number, a.terms_accepted_at, a.status, a.rejection_reason,
+              a.mobile_number, a.blood_group, a.blood_connect_contact_consent, a.terms_accepted_at, a.status, a.rejection_reason,
               a.volunteer_id, a.reviewed_by, a.reviewed_at, a.submitted_at, a.updated_at,
               d.name AS department_name, ab.name AS batch_name,
               ab.batch_code, s.label AS semester_label,
@@ -174,7 +231,7 @@ volunteersRouter.post(
       const applicationRes = await tx.query<{
         id: string; status: string; department_id: string; full_name: string;
         registration_number: string; course: string; batch_id: string; batch_semester_id: string;
-        email: string; mobile_number: string; gender: string | null; password_hash: string;
+        email: string; mobile_number: string; gender: string | null; blood_group: string | null; blood_connect_contact_consent: boolean; password_hash: string;
       }>(
         `SELECT * FROM volunteer_applications WHERE id = $1 FOR UPDATE`,
         [applicationId],
@@ -309,13 +366,13 @@ volunteersRouter.post(
         const volunteer = await tx.query<{ id: string }>(
           `INSERT INTO volunteers (
              user_id, full_name, registration_number, department_id, course,
-             batch_id, current_semester_id, email, mobile_number, gender, qr_token, account_status
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'ACTIVE') RETURNING id`,
+             batch_id, current_semester_id, email, mobile_number, gender, blood_group, blood_connect_contact_consent, qr_token, account_status
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'ACTIVE') RETURNING id`,
           [
             user.rows[0].id, application.full_name, application.registration_number,
             application.department_id, application.course, application.batch_id,
             semester.rows[0].semester_id, application.email, application.mobile_number,
-            application.gender, generateQrToken(application.registration_number),
+            application.gender, application.blood_group, application.blood_connect_contact_consent, generateQrToken(application.registration_number),
           ],
         );
         await tx.query(

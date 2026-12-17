@@ -35,6 +35,7 @@ class PageErrorBoundary extends React.Component<
 const AnnouncementsPage = lazy(() => import('./pages/AnnouncementsPage').then((m) => ({ default: m.AnnouncementsPage })));
 const AttendancePage = lazy(() => import('./pages/AttendancePage').then((m) => ({ default: m.AttendancePage })));
 const BatchesPage = lazy(() => import('./pages/BatchesPage').then((m) => ({ default: m.BatchesPage })));
+const BloodConnectPage = lazy(() => import('./pages/BloodConnectPage').then((m) => ({ default: m.BloodConnectPage })));
 const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const ConvenorsPage = lazy(() => import('./pages/ConvenorsPage').then((m) => ({ default: m.ConvenorsPage })));
 const CreditRequirementManagementPage = lazy(() => import('./pages/CreditRequirementManagementPage').then((m) => ({ default: m.CreditRequirementManagementPage })));
@@ -183,6 +184,7 @@ export function App() {
                 </ProtectedRoute>
               }
             />
+            <Route path="blood-connect" element={<ProtectedRoute requiredPermission={[PERMISSIONS.VOLUNTEERS_VIEW_ALL, PERMISSIONS.VOLUNTEERS_VIEW_DEPT]}><BloodConnectPage /></ProtectedRoute>} />
             <Route path="profile" element={<ProfilePage />} />
           </Route>
 

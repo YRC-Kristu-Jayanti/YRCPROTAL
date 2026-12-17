@@ -130,7 +130,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.status).toBe(200);
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
-    expect(res.body.data.databaseSchema).toBe('015_profile_and_credit_requirement_versions.sql');
+    expect(res.body.data.databaseSchema).toBe('016_blood_connect_blood_groups.sql');
   });
 
   it('1a. Same-origin cookie requests pass CSRF checks even when the origin is not configured explicitly', async () => {
@@ -1741,5 +1741,116 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const reusedToken = await client.get('/api/v1/auth/me', commAdminToken);
     expect(reusedToken.status).toBe(401);
     expect(reusedToken.body.error.code).toBe('SESSION_REVOKED');
+  });
+
+  it('4b. Blood Connect enforces consent, department scope, revocation, and approval transfer', async () => {
+    // This test creates an approved volunteer, so run it last to avoid changing earlier report totals.
+    // Test 8i deactivates this account and increments token_version; restore both sides
+    // of the fixture and log in again so the profile request uses a current active session.
+    await db.query(`UPDATE volunteers SET account_status = 'ACTIVE' WHERE id = $1`, [vol2026Id]);
+    await db.query(
+      `UPDATE users SET status = 'ACTIVE' WHERE id = (SELECT user_id FROM volunteers WHERE id = $1)`,
+      [vol2026Id],
+    );
+    const bloodConnectLogin = await client.post('/api/v1/auth/login', {
+      email: 'ananya.26bcaa101@kristujayanti.com',
+      password: 'Volunteer@123',
+    });
+    expect(bloodConnectLogin.status).toBe(200);
+    vol2026Token = bloodConnectLogin.body.data.accessToken;
+    await db.query(
+      `UPDATE volunteers
+       SET blood_group = 'O+', blood_connect_contact_consent = TRUE
+       WHERE id = $1`,
+      [vol2026Id],
+    );
+    await db.query(
+      `UPDATE volunteers
+       SET blood_group = 'AB+', blood_connect_contact_consent = FALSE
+       WHERE id = $1`,
+      [vol2027Id],
+    );
+
+    const initialDirectory = await client.get('/api/v1/volunteers/blood-connect', superAdminToken);
+    expect(initialDirectory.status).toBe(200);
+    expect(initialDirectory.body.data).toHaveLength(1);
+    expect(initialDirectory.body.data[0]).toMatchObject({
+      registration_number: '26BCAA101',
+      blood_group: 'O+',
+      mobile_number: expect.any(String),
+    });
+
+    const departmentDirectory = await client.get('/api/v1/volunteers/blood-connect', csAdminToken);
+    expect(departmentDirectory.status).toBe(200);
+    expect(departmentDirectory.body.data.map((row: { registration_number: string }) => row.registration_number))
+      .toEqual(['26BCAA101']);
+    expect((await client.get(
+      `/api/v1/volunteers/blood-connect?departmentId=${commDeptId}`,
+      csAdminToken,
+    )).status).toBe(403);
+
+    const filtered = await client.get('/api/v1/volunteers/blood-connect?bloodGroup=O%2B', superAdminToken);
+    expect(filtered.body.data.map((row: { registration_number: string }) => row.registration_number))
+      .toEqual(['26BCAA101']);
+
+    const revoked = await client.patch('/api/v1/auth/profile', {
+      bloodConnectContactConsent: false,
+    }, vol2026Token);
+    expect(revoked.status).toBe(200);
+    const afterRevocation = await client.get('/api/v1/volunteers/blood-connect', superAdminToken);
+    expect(afterRevocation.body.data).toHaveLength(0);
+
+    const registration = await client.post('/api/v1/auth/register', {
+      fullName: 'Blood Connect Approval Test',
+      dateOfBirth: '2005-05-05',
+      registrationNumber: '26BCAA901',
+      departmentId: csDeptId,
+      course: 'BCA',
+      batchId: batch2026Id,
+      email: 'blood.connect.approval@kristujayanti.com',
+      mobileNumber: '9876500901',
+      password: 'Volunteer@123',
+      confirmPassword: 'Volunteer@123',
+      termsAccepted: true,
+      bloodGroup: 'B+',
+      bloodConnectContactConsent: true,
+    });
+    expect(registration.status).toBe(201);
+
+    const pending = await db.query<{
+      blood_group: string;
+      blood_connect_contact_consent: boolean;
+    }>(
+      `SELECT blood_group, blood_connect_contact_consent
+       FROM volunteer_applications WHERE id = $1`,
+      [registration.body.data.applicationId],
+    );
+    expect(pending.rows[0]).toMatchObject({
+      blood_group: 'B+',
+      blood_connect_contact_consent: true,
+    });
+
+    const approval = await client.post(
+      `/api/v1/volunteers/registrations/${registration.body.data.applicationId}/decision`,
+      { action: 'approve', emailOwnershipVerified: true },
+      superAdminToken,
+    );
+    expect(approval.status).toBe(200);
+
+    const approved = await db.query<{
+      blood_group: string;
+      blood_connect_contact_consent: boolean;
+    }>(
+      `SELECT blood_group, blood_connect_contact_consent
+       FROM volunteers WHERE registration_number = '26BCAA901'`,
+    );
+    expect(approved.rows[0]).toMatchObject({
+      blood_group: 'B+',
+      blood_connect_contact_consent: true,
+    });
+
+    const afterApproval = await client.get('/api/v1/volunteers/blood-connect?bloodGroup=B%2B', superAdminToken);
+    expect(afterApproval.body.data.map((row: { registration_number: string }) => row.registration_number))
+      .toContain('26BCAA901');
   });
 });

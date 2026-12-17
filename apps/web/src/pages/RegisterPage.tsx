@@ -35,6 +35,8 @@ export function RegisterPage() {
     email: '',
     mobileNumber: '',
     gender: 'PREFER_NOT_TO_SAY',
+    bloodGroup: 'UNKNOWN',
+    bloodConnectContactConsent: false,
     password: '',
     confirmPassword: '',
     termsAccepted: false,
@@ -224,6 +226,21 @@ export function RegisterPage() {
                 </select>
               </div>
               <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">Blood Group *</label>
+                <select
+                  required
+                  value={form.bloodGroup}
+                  onChange={(e) => setForm({ ...form, bloodGroup: e.target.value })}
+                  className={inputCls}
+                >
+                  <option value="UNKNOWN" className="bg-zinc-900">Not known / Not tested</option>
+                  {['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'].map((group) => (
+                    <option key={group} value={group} className="bg-zinc-900">{group}</option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[10px] text-zinc-500">Choose UNKNOWN if you have not confirmed your blood group.</p>
+              </div>
+              <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">Email *</label>
                 <input
                   type="email"
@@ -246,6 +263,11 @@ export function RegisterPage() {
                 />
               </div>
             </div>
+
+            <label className="flex items-start gap-2 text-xs text-zinc-300">
+              <input type="checkbox" checked={form.bloodConnectContactConsent} onChange={(e) => setForm({ ...form, bloodConnectContactConsent: e.target.checked })} className="mt-0.5 accent-rose-500" />
+              <span>I agree to let authorized YRC coordinators view my phone number in Blood Connect for genuine blood-request coordination. This is optional and does not commit me to donating blood.</span>
+            </label>
 
             <div>
               <label className="block text-xs font-medium text-zinc-300 mb-1">

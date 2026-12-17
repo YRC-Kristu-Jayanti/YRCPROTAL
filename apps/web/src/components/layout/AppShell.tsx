@@ -13,6 +13,7 @@ import {
   Layers,
   LayoutDashboard,
   KeyRound,
+  HeartPulse,
   LogOut,
   Menu,
   QrCode,
@@ -37,13 +38,22 @@ interface NavItem {
 }
 
 export function AppShell() {
-  const { user, logout, hasPermission } = useAuth();
+  const { user, volunteerProfile, logout, hasPermission, refreshUser } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const outlet = useOutlet();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [bloodGroupDraft, setBloodGroupDraft] = useState('UNKNOWN');
+  const [bloodGroupSaving, setBloodGroupSaving] = useState(false);
+  const [bloodContactConsent, setBloodContactConsent] = useState(false);
+  const [bloodGroupDismissed, setBloodGroupDismissed] = useState(false);
+  const [bloodGroupError, setBloodGroupError] = useState<string | null>(null);
   const [unreadAnnouncements, setUnreadAnnouncements] = useState(0);
+
+  useEffect(() => {
+    setBloodContactConsent(volunteerProfile?.blood_connect_contact_consent ?? false);
+  }, [volunteerProfile?.id, volunteerProfile?.blood_connect_contact_consent]);
 
   useEffect(() => {
     setMobileOpen(false);
@@ -86,6 +96,12 @@ export function AppShell() {
       to: '/volunteers',
       label: 'Volunteers',
       icon: <Users className="w-4 h-4" />,
+      show: hasPermission(PERMISSIONS.VOLUNTEERS_VIEW_ALL) || hasPermission(PERMISSIONS.VOLUNTEERS_VIEW_DEPT),
+    },
+    {
+      to: '/blood-connect',
+      label: 'Blood Connect',
+      icon: <HeartPulse className="w-4 h-4" />,
       show: hasPermission(PERMISSIONS.VOLUNTEERS_VIEW_ALL) || hasPermission(PERMISSIONS.VOLUNTEERS_VIEW_DEPT),
     },
     {
@@ -167,6 +183,20 @@ export function AppShell() {
       show: true,
     },
   ].filter((i) => i.show);
+
+  const handleBloodGroupSave = async () => {
+    setBloodGroupSaving(true);
+    setBloodGroupError(null);
+    try {
+      await api.patch('/auth/profile', { bloodGroup: bloodGroupDraft, bloodConnectContactConsent: bloodContactConsent });
+      await refreshUser();
+      setBloodGroupDismissed(true);
+    } catch {
+      setBloodGroupError('Could not save your blood group. Please try again.');
+    } finally {
+      setBloodGroupSaving(false);
+    }
+  };
 
   const handleLogout = async () => {
     await logout();
@@ -369,6 +399,34 @@ export function AppShell() {
           </footer>
         </main>
       </div>
+      {user.role === ROLES.VOLUNTEER && volunteerProfile && !volunteerProfile.blood_group && !bloodGroupDismissed && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/75 backdrop-blur-md p-4">
+          <section role="dialog" aria-modal="true" aria-labelledby="blood-group-title" className="w-full max-w-md rounded-3xl border border-rose-400/20 bg-[#171316] p-6 shadow-2xl">
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-300">
+              <span className="text-2xl">🩸</span>
+            </div>
+            <p className="text-[10px] font-semibold uppercase tracking-[.2em] text-rose-300">Blood Connect · KJU</p>
+            <h2 id="blood-group-title" className="mt-2 text-xl font-bold text-white">Update your blood group</h2>
+            <p className="mt-2 text-sm leading-6 text-zinc-400">Help the authorized YRC coordinators identify potential blood donors when an urgent request comes in. You can choose “Not known / Not tested” if you are unsure.</p>
+            <label className="mt-5 block text-xs font-medium text-zinc-300">Your blood group
+              <select value={bloodGroupDraft} onChange={(e) => setBloodGroupDraft(e.target.value)} className="mt-2 w-full rounded-xl border border-white/10 bg-white/[.06] px-3 py-3 text-sm text-white outline-none focus:border-rose-400/50">
+                <option value="UNKNOWN" className="bg-zinc-900">Not known / Not tested</option>
+                {['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'].map((group) => <option key={group} value={group} className="bg-zinc-900">{group}</option>)}
+              </select>
+            </label>
+            <p className="mt-3 text-[11px] leading-5 text-zinc-500">Your details are used for YRC coordination. Sharing a blood group does not mean you have agreed to donate; any donation must be voluntary and medically assessed.</p>
+            <label className="mt-4 flex items-start gap-2 text-xs leading-5 text-zinc-300">
+              <input type="checkbox" checked={bloodContactConsent} onChange={(e) => setBloodContactConsent(e.target.checked)} className="mt-1 accent-rose-500" />
+              <span>Optional: allow authorized YRC coordinators to view my phone number in the Blood Connect directory for genuine blood requests.</span>
+            </label>
+            {bloodGroupError && <p role="alert" className="mt-3 text-xs text-rose-300">{bloodGroupError}</p>}
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => setBloodGroupDismissed(true)} className="rounded-full border border-white/10 px-4 py-2.5 text-xs font-semibold text-zinc-300 hover:bg-white/[.06]">Remind me later</button>
+              <button type="button" disabled={bloodGroupSaving} onClick={() => void handleBloodGroupSave()} className="rounded-full bg-rose-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-60">{bloodGroupSaving ? 'Saving…' : 'Save blood group'}</button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
