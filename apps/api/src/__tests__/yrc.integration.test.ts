@@ -1389,8 +1389,16 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(updated.status).toBe(200);
     expect(updated.body.data.sort_order).toBe(8);
     expect(updated.body.data.updated_at).toBeTruthy();
-    expect((await client.delete(`/api/v1/convenors/${created.body.data.id}`, commAdminToken)).status).toBe(200);
-    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, commAdminToken)).status).toBe(200);
+    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, vol2027Token)).status).toBe(403);
+    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, csAdminToken)).status).toBe(403);
+    const removedLinked = await client.delete(`/api/v1/convenors/${linked.body.data.id}`, commAdminToken);
+    expect(removedLinked.status).toBe(200);
+    expect(removedLinked.body.data).toMatchObject({ id: linked.body.data.id, removed: true });
+    expect((await db.query('SELECT id FROM department_convenors WHERE id = $1', [linked.body.data.id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [coordinator.id])).rows).toHaveLength(1);
+    const removedManual = await client.delete(`/api/v1/convenors/${created.body.data.id}`, commAdminToken);
+    expect(removedManual.status).toBe(200);
+    expect((await db.query('SELECT id FROM department_convenors WHERE id = $1', [created.body.data.id])).rows).toHaveLength(0);
   });
 
   it('8e. Explicit registration batches win over inferred years and archived batches reject applications', async () => {
