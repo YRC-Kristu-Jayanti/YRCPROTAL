@@ -36,7 +36,6 @@ export function RegisterPage() {
     mobileNumber: '',
     gender: 'PREFER_NOT_TO_SAY',
     bloodGroup: 'UNKNOWN',
-    bloodConnectContactConsent: false,
     password: '',
     confirmPassword: '',
     termsAccepted: false,
@@ -95,15 +94,15 @@ export function RegisterPage() {
       <motion.div
         initial={{ opacity: 0, y: 14 }}
         animate={{ opacity: 1, y: 0 }}
-        className="auth-card w-full max-w-3xl glass-mirror rounded-3xl p-6 sm:p-9"
+        className="auth-card w-full max-w-4xl glass-mirror rounded-3xl p-5 sm:p-7 lg:p-9"
       >
-        <div className="flex items-center gap-3 mb-6">
-          <YrcLogo size={44} />
-          <div className="border-l border-white/10 pl-4">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#FB7185]">
+        <div className="mb-7 flex min-w-0 items-center gap-3 sm:gap-4">
+          <YrcLogo size={48} className="self-center" />
+          <div className="min-w-0 border-l border-white/10 pl-3 sm:pl-4">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#FB7185] sm:text-[11px] sm:tracking-[0.18em]">
               Youth Red Cross · KJU Bengaluru
             </p>
-            <h1 className="text-2xl font-bold font-display text-white">
+            <h1 className="mt-1 text-xl font-bold font-display leading-tight text-white sm:text-2xl">
               YRC Volunteer Self-Registration
             </h1>
           </div>
@@ -125,7 +124,7 @@ export function RegisterPage() {
             <Link to="/register/track" className="mt-4 inline-flex font-semibold text-amber-300 hover:underline">Track your application</Link>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} className="register-form space-y-6">
             {error && (
               <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200 flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 shrink-0" />
@@ -133,7 +132,7 @@ export function RegisterPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid min-w-0 grid-cols-1 gap-x-5 gap-y-5 sm:grid-cols-2 sm:gap-x-6 lg:gap-x-8">
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">Full Name *</label>
                 <input
@@ -264,13 +263,11 @@ export function RegisterPage() {
               </div>
             </div>
 
-            <label className="flex items-start gap-2 text-xs text-zinc-300">
-              <input type="checkbox" checked={form.bloodConnectContactConsent} onChange={(e) => setForm({ ...form, bloodConnectContactConsent: e.target.checked })} className="mt-0.5 accent-rose-500" />
-              <span>I agree to let authorized YRC coordinators view my phone number in Blood Connect for genuine blood-request coordination. This is optional and does not commit me to donating blood.</span>
-            </label>
+            <p className="rounded-xl border border-white/10 bg-white/[.03] p-3 text-xs leading-5 text-zinc-300">Your phone number is collected for YRC administration. Authorized YRC coordinators may access it for university-wide blood-donation coordination. It is not publicly available, and this does not commit you to donating blood.</p>
 
-            <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1">
+            <div className="grid min-w-0 grid-cols-1 gap-x-6 gap-y-5 sm:grid-cols-2">
+              <div className="flex min-w-0 flex-col gap-1.5">
+              <label className="block text-xs font-medium text-zinc-300">
                 Account Password (min 8 characters) *
               </label>
               <input
@@ -282,7 +279,9 @@ export function RegisterPage() {
                 placeholder="Create a strong password"
                 className={inputCls}
               />
-              <label htmlFor={`${formId}-confirm-password`} className="mt-3 block text-xs font-medium text-zinc-300 mb-1">Confirm password *</label>
+              </div>
+              <div className="flex min-w-0 flex-col gap-1.5">
+              <label htmlFor={`${formId}-confirm-password`} className="block text-xs font-medium text-zinc-300">Confirm password *</label>
               <input
                 id={`${formId}-confirm-password`}
                 type="password"
@@ -291,8 +290,9 @@ export function RegisterPage() {
                 value={form.confirmPassword}
                 onChange={(e) => setForm({ ...form, confirmPassword: e.target.value })}
                 placeholder="Confirm password"
-                className={`${inputCls} mt-3`}
+                className={inputCls}
               />
+              </div>
             </div>
 
             <label className="flex items-start gap-2 text-xs text-zinc-300">
@@ -301,19 +301,19 @@ export function RegisterPage() {
                 required
                 checked={form.termsAccepted}
                 onChange={(e) => setForm({ ...form, termsAccepted: e.target.checked })}
-                className="mt-0.5 accent-rose-500"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-rose-500"
               />
-              <span>I confirm my information is accurate and agree to have my volunteer application reviewed by the YRC team.</span>
+              <span className="leading-5">I confirm my information is accurate and agree to have my volunteer application reviewed by the YRC team.</span>
             </label>
 
-            <button type="submit" disabled={submitting} className={`${btnPrimaryCls} w-full`}>
+            <button type="submit" disabled={submitting} className={`${btnPrimaryCls} min-h-12 w-full px-5`}>
               <UserPlus className="w-4 h-4" />
               {submitting ? 'Submitting Registration...' : 'Submit Registration for Approval'}
             </button>
           </form>
         )}
 
-        {!submitted && <div className="mt-6 pt-5 border-t border-white/10 text-center text-xs text-zinc-400">
+        {!submitted && <div className="mt-7 border-t border-white/10 pt-5 text-center text-xs leading-5 text-zinc-400">
           <Link to="/register/track" className="font-semibold text-amber-300 hover:underline">Track an existing application</Link>
           {' · '}
           <Link to="/login" className="font-semibold text-[#FB7185] hover:underline">Already a volunteer? Sign in</Link>

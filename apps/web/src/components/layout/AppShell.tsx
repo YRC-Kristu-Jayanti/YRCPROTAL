@@ -22,7 +22,6 @@ import {
   ShieldCheck,
   UserCircle2,
   Users,
-  UsersRound,
   X,
 } from 'lucide-react';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
@@ -46,14 +45,14 @@ export function AppShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [bloodGroupDraft, setBloodGroupDraft] = useState('UNKNOWN');
   const [bloodGroupSaving, setBloodGroupSaving] = useState(false);
-  const [bloodContactConsent, setBloodContactConsent] = useState(false);
   const [bloodGroupDismissed, setBloodGroupDismissed] = useState(false);
   const [bloodGroupError, setBloodGroupError] = useState<string | null>(null);
   const [unreadAnnouncements, setUnreadAnnouncements] = useState(0);
 
   useEffect(() => {
-    setBloodContactConsent(volunteerProfile?.blood_connect_contact_consent ?? false);
-  }, [volunteerProfile?.id, volunteerProfile?.blood_connect_contact_consent]);
+    setBloodGroupDismissed(false);
+    setBloodGroupDraft(volunteerProfile?.blood_group || 'UNKNOWN');
+  }, [user?.id, volunteerProfile?.id, volunteerProfile?.blood_group]);
 
   useEffect(() => {
     setMobileOpen(false);
@@ -102,13 +101,7 @@ export function AppShell() {
       to: '/blood-connect',
       label: 'Blood Connect',
       icon: <HeartPulse className="w-4 h-4" />,
-      show: hasPermission(PERMISSIONS.VOLUNTEERS_VIEW_ALL) || hasPermission(PERMISSIONS.VOLUNTEERS_VIEW_DEPT),
-    },
-    {
-      to: '/convenors',
-      label: 'Student Convenors',
-      icon: <UsersRound className="w-4 h-4" />,
-      show: true,
+      show: hasPermission(PERMISSIONS.BLOOD_CONNECT_VIEW),
     },
     {
       to: '/batches',
@@ -188,7 +181,7 @@ export function AppShell() {
     setBloodGroupSaving(true);
     setBloodGroupError(null);
     try {
-      await api.patch('/auth/profile', { bloodGroup: bloodGroupDraft, bloodConnectContactConsent: bloodContactConsent });
+      await api.patch('/auth/profile', { bloodGroup: bloodGroupDraft });
       await refreshUser();
       setBloodGroupDismissed(true);
     } catch {
@@ -306,14 +299,14 @@ export function AppShell() {
             </div>
             {navItems.map((item, index) => {
               const group = item.to === '/dashboard' ? 'Workspace'
-                : ['/departments', '/volunteers', '/convenors'].includes(item.to) ? 'Community'
+                : ['/departments', '/volunteers'].includes(item.to) ? 'Community'
                 : ['/events', '/attendance', '/qr-scanner'].includes(item.to) ? 'Operations'
                 : ['/batches', '/semesters', '/eligibility', '/credit-requirements'].includes(item.to) ? 'Academic'
                 : ['/announcements', '/reports'].includes(item.to) ? 'Insights'
                 : 'Administration';
               const previous = index > 0 ? navItems[index - 1] : null;
               const previousGroup = previous ? (previous.to === '/dashboard' ? 'Workspace'
-                : ['/departments', '/volunteers', '/convenors'].includes(previous.to) ? 'Community'
+                : ['/departments', '/volunteers'].includes(previous.to) ? 'Community'
                 : ['/events', '/attendance', '/qr-scanner'].includes(previous.to) ? 'Operations'
                 : ['/batches', '/semesters', '/eligibility'].includes(previous.to) ? 'Academic'
                 : ['/announcements', '/reports'].includes(previous.to) ? 'Insights' : 'Administration') : '';
@@ -415,10 +408,6 @@ export function AppShell() {
               </select>
             </label>
             <p className="mt-3 text-[11px] leading-5 text-zinc-500">Your details are used for YRC coordination. Sharing a blood group does not mean you have agreed to donate; any donation must be voluntary and medically assessed.</p>
-            <label className="mt-4 flex items-start gap-2 text-xs leading-5 text-zinc-300">
-              <input type="checkbox" checked={bloodContactConsent} onChange={(e) => setBloodContactConsent(e.target.checked)} className="mt-1 accent-rose-500" />
-              <span>Optional: allow authorized YRC coordinators to view my phone number in the Blood Connect directory for genuine blood requests.</span>
-            </label>
             {bloodGroupError && <p role="alert" className="mt-3 text-xs text-rose-300">{bloodGroupError}</p>}
             <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button type="button" onClick={() => setBloodGroupDismissed(true)} className="rounded-full border border-white/10 px-4 py-2.5 text-xs font-semibold text-zinc-300 hover:bg-white/[.06]">Remind me later</button>

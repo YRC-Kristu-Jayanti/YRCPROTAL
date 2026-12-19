@@ -52,7 +52,7 @@ export function BloodConnectPage() {
       <PageHeader title="Blood Connect" subtitle="KJU student blood-group directory for authorized YRC coordination" />
       <div className="rounded-2xl border border-rose-400/20 bg-rose-500/[.07] p-4 text-xs leading-6 text-rose-100/90">
         <div className="flex items-center gap-2 font-semibold text-rose-200"><HeartPulse className="h-4 w-4" /> Responsible use of student information</div>
-        Only students who explicitly opt in are listed here. Contact details are visible to authorized YRC personnel for genuine blood-request coordination. A listed blood group does not mean the student has agreed to donate or is medically eligible. Donation is always voluntary; hospitals must confirm compatibility and eligibility.
+        Contact details are available only to authorized YRC coordinators for university-wide blood-request coordination. A listed blood group does not mean the student has agreed to donate or is medically eligible. Donation is always voluntary; hospitals must confirm compatibility and eligibility.
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_190px_auto]">
         <div className="relative"><Search className="absolute left-3 top-3 h-4 w-4 text-zinc-500" /><input aria-label="Search students" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search name, registration no., phone, department…" className={`${inputCls} pl-10`} /></div>

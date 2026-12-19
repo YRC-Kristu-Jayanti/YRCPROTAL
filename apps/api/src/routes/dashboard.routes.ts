@@ -145,6 +145,10 @@ dashboardRouter.get(
              FROM eligibility_records er
              JOIN volunteers v ON v.id = er.volunteer_id
              JOIN departments d ON d.id = v.department_id
+             JOIN batch_semesters bs
+               ON bs.id = er.batch_semester_id
+              AND bs.batch_id = v.batch_id
+              AND bs.semester_id = v.current_semester_id
              WHERE er.is_snapshot = FALSE AND er.status = 'NOT_ELIGIBLE' AND v.account_status = 'ACTIVE'
              ORDER BY er.activities_completed ASC, v.full_name ASC LIMIT 8`,
           ),
@@ -218,6 +222,10 @@ dashboardRouter.get(
         `SELECT v.id, v.full_name, v.registration_number, er.activities_completed, er.activities_required
          FROM eligibility_records er
          JOIN volunteers v ON v.id = er.volunteer_id
+         JOIN batch_semesters bs
+           ON bs.id = er.batch_semester_id
+          AND bs.batch_id = v.batch_id
+          AND bs.semester_id = v.current_semester_id
          WHERE v.department_id = ANY($1::uuid[])
            AND er.is_snapshot = FALSE
            AND er.status = 'NOT_ELIGIBLE'

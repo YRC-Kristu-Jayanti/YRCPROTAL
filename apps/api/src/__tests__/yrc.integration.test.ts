@@ -1308,6 +1308,30 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
   });
 
   it('8c. Assigned department managers maintain contact cards visible to their volunteers', async () => {
+    await db.query(`UPDATE users SET mobile_number = '9876500088' WHERE email = 'comm.admin@kristujayanti.com'`);
+    const coordinatorAccounts = await client.get('/api/v1/convenors/accounts', commAdminToken);
+    expect(coordinatorAccounts.status).toBe(200);
+    const coordinator = coordinatorAccounts.body.data.find((account: { email: string }) => account.email === 'comm.admin@kristujayanti.com');
+    expect(coordinator).toBeDefined();
+    expect(coordinator.password_hash).toBeUndefined();
+    const linked = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId,
+      userId: coordinator.id,
+      name: 'untrusted client value',
+      designation: 'untrusted client value',
+      sortOrder: 1,
+    }, commAdminToken);
+    expect(linked.status).toBe(201);
+    expect(linked.body.data).toMatchObject({ name: coordinator.full_name, email: coordinator.email, phone: coordinator.mobile_number });
+    const duplicateLink = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId, userId: coordinator.id, name: coordinator.full_name, designation: coordinator.role_name,
+    }, commAdminToken);
+    expect(duplicateLink.status).toBe(409);
+    expect((await client.get('/api/v1/convenors/accounts', vol2027Token)).status).toBe(403);
+    const secretaryLogin = await client.post('/api/v1/auth/login', { email: 'cstd.secretary@kristujayanti.com', password: 'Password@123' });
+    expect(secretaryLogin.status).toBe(200);
+    const secretaryToken = secretaryLogin.body.data.accessToken as string;
+
     const created = await client.post('/api/v1/convenors', {
       departmentId: commDeptId,
       name: 'Commerce Contact',
@@ -1320,8 +1344,42 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const volunteerContacts = await client.get('/api/v1/convenors', vol2027Token);
     expect(volunteerContacts.status).toBe(200);
     expect(volunteerContacts.body.data).toContainEqual(
-      expect.objectContaining({ id: created.body.data.id, updated_at: created.body.data.updated_at }),
+      expect.objectContaining({ id: created.body.data.id, updated_at: created.body.data.updated_at, phone: null }),
     );
+    const publicContact = volunteerContacts.body.data.find((contact: { id: string }) => contact.id === linked.body.data.id);
+    expect(publicContact).toMatchObject({ name: coordinator.full_name, designation: coordinator.role_name, email: coordinator.email, phone: coordinator.mobile_number });
+
+    const directoryRoles = [
+      ['SUPER_ADMIN', superAdminToken],
+      ['DEPARTMENT_ADMIN', csAdminToken],
+      ['DEPARTMENT_LEADER', sharedLeaderToken],
+      ['JOINT_SECRETARY', secretaryToken],
+      ['VOLUNTEER', vol2027Token],
+    ] as const;
+    for (const [role, token] of directoryRoles) {
+      const contacts = await client.get('/api/v1/convenors', token);
+      expect(contacts.status, `${role} Convenors directory`).toBe(200);
+      expect(contacts.body.data).toContainEqual(expect.objectContaining({ id: linked.body.data.id, phone: coordinator.mobile_number, email: coordinator.email }));
+      const leadership = await client.get('/api/v1/convenors/leadership', token);
+      expect(leadership.status, `${role} leadership directory`).toBe(200);
+      expect(leadership.body.data.length).toBeGreaterThan(0);
+      expect(leadership.body.data.some((row: { department_id: string }) => row.department_id === commDeptId)).toBe(true);
+    }
+    for (const token of [vol2027Token, sharedLeaderToken, secretaryToken]) {
+      expect((await client.get('/api/v1/convenors/accounts', token)).status).toBe(403);
+      expect((await client.post('/api/v1/convenors', { departmentId: commDeptId, name: 'Unauthorized', designation: 'Test' }, token)).status).toBe(403);
+    }
+
+    const bloodConnectRoles = [
+      ['SUPER_ADMIN', superAdminToken, 200],
+      ['DEPARTMENT_ADMIN', csAdminToken, 200],
+      ['DEPARTMENT_LEADER', sharedLeaderToken, 200],
+      ['JOINT_SECRETARY', secretaryToken, 200],
+      ['VOLUNTEER', vol2027Token, 403],
+    ] as const;
+    for (const [role, token, expectedStatus] of bloodConnectRoles) {
+      expect((await client.get('/api/v1/volunteers/blood-connect', token)).status, `${role} Blood Connect`).toBe(expectedStatus);
+    }
 
     const updated = await client.patch(
       `/api/v1/convenors/${created.body.data.id}`,
@@ -1332,6 +1390,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(updated.body.data.sort_order).toBe(8);
     expect(updated.body.data.updated_at).toBeTruthy();
     expect((await client.delete(`/api/v1/convenors/${created.body.data.id}`, commAdminToken)).status).toBe(200);
+    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, commAdminToken)).status).toBe(200);
   });
 
   it('8e. Explicit registration batches win over inferred years and archived batches reject applications', async () => {
@@ -1743,7 +1802,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(reusedToken.body.error.code).toBe('SESSION_REVOKED');
   });
 
-  it('4b. Blood Connect enforces consent, department scope, revocation, and approval transfer', async () => {
+  it('4b. Blood Connect grants university-wide coordinator access and blocks volunteers', async () => {
     // This test creates an approved volunteer, so run it last to avoid changing earlier report totals.
     // Test 8i deactivates this account and increments token_version; restore both sides
     // of the fixture and log in again so the profile request uses a current active session.
@@ -1773,8 +1832,8 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
     const initialDirectory = await client.get('/api/v1/volunteers/blood-connect', superAdminToken);
     expect(initialDirectory.status).toBe(200);
-    expect(initialDirectory.body.data).toHaveLength(1);
-    expect(initialDirectory.body.data[0]).toMatchObject({
+    expect(initialDirectory.body.data.length).toBeGreaterThanOrEqual(2);
+    expect(initialDirectory.body.data.find((row: { registration_number: string }) => row.registration_number === '26BCAA101')).toMatchObject({
       registration_number: '26BCAA101',
       blood_group: 'O+',
       mobile_number: expect.any(String),
@@ -1782,23 +1841,20 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
     const departmentDirectory = await client.get('/api/v1/volunteers/blood-connect', csAdminToken);
     expect(departmentDirectory.status).toBe(200);
-    expect(departmentDirectory.body.data.map((row: { registration_number: string }) => row.registration_number))
-      .toEqual(['26BCAA101']);
-    expect((await client.get(
-      `/api/v1/volunteers/blood-connect?departmentId=${commDeptId}`,
-      csAdminToken,
-    )).status).toBe(403);
+    expect(departmentDirectory.body.data.map((row: { registration_number: string }) => row.registration_number)).toContain('27BTEST998');
+    expect((await client.get('/api/v1/volunteers/blood-connect', sharedLeaderToken)).status).toBe(200);
+    expect((await client.get('/api/v1/volunteers/blood-connect', vol2026Token)).status).toBe(403);
+    expect((await client.get('/api/v1/volunteers/blood-connect')).status).toBe(401);
+    const secretaryLogin = await client.post('/api/v1/auth/login', { email: 'cstd.secretary@kristujayanti.com', password: 'Password@123' });
+    expect(secretaryLogin.status).toBe(200);
+    expect((await client.get('/api/v1/volunteers/blood-connect', secretaryLogin.body.data.accessToken)).status).toBe(200);
 
     const filtered = await client.get('/api/v1/volunteers/blood-connect?bloodGroup=O%2B', superAdminToken);
     expect(filtered.body.data.map((row: { registration_number: string }) => row.registration_number))
       .toEqual(['26BCAA101']);
 
-    const revoked = await client.patch('/api/v1/auth/profile', {
-      bloodConnectContactConsent: false,
-    }, vol2026Token);
-    expect(revoked.status).toBe(200);
     const afterRevocation = await client.get('/api/v1/volunteers/blood-connect', superAdminToken);
-    expect(afterRevocation.body.data).toHaveLength(0);
+    expect(afterRevocation.body.data.map((row: { registration_number: string }) => row.registration_number)).toContain('26BCAA101');
 
     const registration = await client.post('/api/v1/auth/register', {
       fullName: 'Blood Connect Approval Test',
@@ -1813,13 +1869,11 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       confirmPassword: 'Volunteer@123',
       termsAccepted: true,
       bloodGroup: 'B+',
-      bloodConnectContactConsent: true,
     });
     expect(registration.status).toBe(201);
 
     const pending = await db.query<{
       blood_group: string;
-      blood_connect_contact_consent: boolean;
     }>(
       `SELECT blood_group, blood_connect_contact_consent
        FROM volunteer_applications WHERE id = $1`,
@@ -1827,7 +1881,6 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     );
     expect(pending.rows[0]).toMatchObject({
       blood_group: 'B+',
-      blood_connect_contact_consent: true,
     });
 
     const approval = await client.post(
@@ -1839,18 +1892,55 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
     const approved = await db.query<{
       blood_group: string;
-      blood_connect_contact_consent: boolean;
     }>(
       `SELECT blood_group, blood_connect_contact_consent
        FROM volunteers WHERE registration_number = '26BCAA901'`,
     );
     expect(approved.rows[0]).toMatchObject({
       blood_group: 'B+',
-      blood_connect_contact_consent: true,
     });
 
     const afterApproval = await client.get('/api/v1/volunteers/blood-connect?bloodGroup=B%2B', superAdminToken);
     expect(afterApproval.body.data.map((row: { registration_number: string }) => row.registration_number))
       .toContain('26BCAA901');
+
+    const savedBloodGroup = await client.patch('/api/v1/auth/profile', { bloodGroup: 'AB-' }, vol2026Token);
+    expect(savedBloodGroup.status).toBe(200);
+    const updatedVolunteerProfile = await client.get('/api/v1/auth/me', vol2026Token);
+    expect(updatedVolunteerProfile.body.data.volunteerProfile.blood_group).toBe('AB-');
+  });
+
+  it('4c. Admin dashboard attention lists include only each volunteer’s current semester', async () => {
+    await db.query(`UPDATE eligibility_records SET status = 'ELIGIBLE' WHERE is_snapshot = FALSE`);
+
+    const slots = await db.query<{ id: string }>(
+      `SELECT bs.id
+       FROM batch_semesters bs
+       JOIN semesters s ON s.id = bs.semester_id
+       WHERE bs.batch_id = $1 AND s.semester_number BETWEEN 1 AND 6`,
+      [batch2026Id],
+    );
+    expect(slots.rows).toHaveLength(6);
+
+    for (const slot of slots.rows) {
+      await db.query(
+        `INSERT INTO eligibility_records (
+           volunteer_id, batch_semester_id, status, activities_completed, activities_required, is_snapshot
+         ) VALUES ($1, $2, 'NOT_ELIGIBLE', 0, 2, FALSE)
+         ON CONFLICT (volunteer_id, batch_semester_id) WHERE is_snapshot = FALSE
+         DO UPDATE SET status = 'NOT_ELIGIBLE', activities_completed = 0, activities_required = 2`,
+        [vol2026Id, slot.id],
+      );
+    }
+
+    const universityDashboard = await client.get('/api/v1/dashboard', superAdminToken);
+    expect(universityDashboard.status).toBe(200);
+    expect(universityDashboard.body.data.volunteersRequiringAttention
+      .filter((volunteer: { id: string }) => volunteer.id === vol2026Id)).toHaveLength(1);
+
+    const departmentDashboard = await client.get('/api/v1/dashboard', csAdminToken);
+    expect(departmentDashboard.status).toBe(200);
+    expect(departmentDashboard.body.data.volunteersRequiringAttention
+      .filter((volunteer: { id: string }) => volunteer.id === vol2026Id)).toHaveLength(1);
   });
 });

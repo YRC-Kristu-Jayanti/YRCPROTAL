@@ -20,14 +20,57 @@ const profileInput = z.object({
 });
 const imageMimeTypes = new Set(['image/jpeg', 'image/png']);
 
+// Authenticated users may view active university-wide coordinator details in the Convenors directory.
+// Account management endpoints remain permission and department scoped below.
+convenorsRouter.get('/leadership', asyncHandler(async (req, res) => {
+  const result = await req.db.query(
+    `SELECT da.id, da.user_id, u.full_name, u.email, u.status AS user_status,
+            r.code AS role_code, r.name AS role_name,
+            d.id AS department_id, d.name AS department_name,
+            COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number,
+            v.id AS volunteer_id, v.registration_number, v.course,
+            ab.batch_code, ab.name AS batch_name
+     FROM department_assignments da
+     JOIN users u ON u.id = da.user_id AND u.status = 'ACTIVE'
+     JOIN roles r ON r.id = da.role_id
+     JOIN departments d ON d.id = da.department_id AND d.status = 'ACTIVE'
+     LEFT JOIN volunteers v ON v.user_id = u.id
+     LEFT JOIN academic_batches ab ON ab.id = v.batch_id
+     WHERE da.is_active = TRUE
+       AND r.code IN ('DEPARTMENT_ADMIN', 'DEPARTMENT_LEADER', 'JOINT_SECRETARY')
+     ORDER BY r.hierarchy_rank, u.full_name, d.name`,
+  );
+  res.json({ success: true, data: result.rows });
+}));
+
+convenorsRouter.get('/accounts', requireAnyPermission([PERMISSIONS.DEPARTMENTS_CREATE_EDIT, PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED]), asyncHandler(async (req, res) => {
+  const user = req.authUser!;
+  const result = await req.db.query(
+    `SELECT DISTINCT ON (u.id, d.id) u.id, u.full_name, u.email,
+            COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number, r.code AS role_code,
+            r.name AS role_name, d.id AS department_id, d.name AS department_name
+     FROM department_assignments da
+     JOIN users u ON u.id = da.user_id AND u.status = 'ACTIVE'
+     LEFT JOIN volunteers v ON v.user_id = u.id
+     JOIN roles r ON r.id = da.role_id
+     JOIN departments d ON d.id = da.department_id AND d.status = 'ACTIVE'
+     WHERE da.is_active = TRUE
+       AND r.code IN ('DEPARTMENT_ADMIN', 'DEPARTMENT_LEADER', 'JOINT_SECRETARY')
+       AND ($1::boolean OR da.department_id = ANY($2::uuid[]))
+     ORDER BY u.id, d.id, r.hierarchy_rank, u.full_name`,
+    [isSuperAdmin(user), user.departmentIds],
+  );
+  res.json({ success: true, data: result.rows });
+}));
+
 convenorsRouter.get('/', asyncHandler(async (req, res) => {
   const user = req.authUser!;
   const askedDepartment = req.query.departmentId ? z.string().uuid().parse(req.query.departmentId) : undefined;
-  if (askedDepartment && !isSuperAdmin(user) && user.departmentIds.length > 0) assertDepartmentAccess(user, askedDepartment);
+  // Convenors is a university-wide read directory for every authenticated account.
   const deptIds = askedDepartment ? [askedDepartment] : null;
   const showInactive = isSuperAdmin(user) && req.query.includeInactive === 'true';
   const result = await req.db.query(
-    `SELECT c.id, c.department_id, c.name, c.designation, c.email, c.phone,
+    `SELECT c.id, c.department_id, c.user_id, c.name, c.designation, c.email, c.phone,
             c.photo_mime_type, c.sort_order, c.is_active, c.updated_at, d.name AS department_name
      FROM department_convenors c JOIN departments d ON d.id = c.department_id
      WHERE d.status = 'ACTIVE' AND ($1::uuid[] IS NULL OR c.department_id = ANY($1::uuid[]))
@@ -44,7 +87,6 @@ convenorsRouter.get('/:id/photo', asyncHandler(async (req, res) => {
   );
   const row = result.rows[0];
   if (!row || (!row.is_active && !isSuperAdmin(req.authUser!))) throw new AppError(404, 'NOT_FOUND', 'Convenor photo not found.');
-  assertDepartmentAccess(req.authUser!, row.department_id);
   if (!row.photo_data || !row.photo_mime_type) throw new AppError(404, 'NOT_FOUND', 'Convenor photo not found.');
   res.setHeader('Content-Type', row.photo_mime_type);
   res.setHeader('Cache-Control', 'private, max-age=300');
@@ -52,19 +94,43 @@ convenorsRouter.get('/:id/photo', asyncHandler(async (req, res) => {
 }));
 
 convenorsRouter.post('/', requireAnyPermission([PERMISSIONS.DEPARTMENTS_CREATE_EDIT, PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED]), memoryUpload.single('photo'), asyncHandler(async (req, res) => {
-  const input = profileInput.parse(req.body);
+  const input = profileInput.extend({ userId: z.string().uuid().optional() }).parse(req.body);
   const departmentId = input.departmentId;
   if (!departmentId) throw new AppError(400, 'DEPARTMENT_REQUIRED', 'Choose a department.');
   assertDepartmentAccess(req.authUser!, departmentId);
   if (req.file && (!imageMimeTypes.has(req.file.mimetype) || req.file.size > 1024 * 1024 || !verifyMagicBytes(req.file.buffer, req.file.mimetype))) {
     throw new AppError(400, 'INVALID_PHOTO', 'Photo must be a PNG or JPEG under 1 MB.');
   }
-  const result = await req.db.query(
-    `INSERT INTO department_convenors (department_id, name, designation, email, phone, sort_order, created_by, photo_data, photo_mime_type)
-     VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9)
-     RETURNING id, department_id, name, designation, email, phone, photo_mime_type, sort_order, is_active, updated_at`,
-    [departmentId, input.name, input.designation, input.email ?? '', input.phone ?? '', input.sortOrder, req.authUser!.id, req.file?.buffer ?? null, req.file?.mimetype ?? null],
-  );
+  let name = input.name;
+  let designation = input.designation;
+  let email = input.email ?? '';
+  let phone = input.phone ?? '';
+  if (input.userId) {
+    const account = await req.db.query<{ full_name: string; email: string; mobile_number: string | null; role_name: string }>(
+      `SELECT u.full_name, u.email, COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number, r.name AS role_name
+       FROM department_assignments da JOIN users u ON u.id=da.user_id LEFT JOIN volunteers v ON v.user_id=u.id JOIN roles r ON r.id=da.role_id
+       WHERE da.user_id=$1 AND da.department_id=$2 AND da.is_active=TRUE AND u.status='ACTIVE'
+         AND r.code IN ('DEPARTMENT_ADMIN','DEPARTMENT_LEADER','JOINT_SECRETARY') LIMIT 1`,
+      [input.userId, departmentId],
+    );
+    if (!account.rows[0]) throw new AppError(400, 'INVALID_COORDINATOR', 'Choose an active coordinator assigned to this department.');
+    name = account.rows[0].full_name;
+    designation = account.rows[0].role_name;
+    email = account.rows[0].email;
+    phone = account.rows[0].mobile_number ?? '';
+  }
+  let result;
+  try {
+    result = await req.db.query(
+      `INSERT INTO department_convenors (department_id, user_id, name, designation, email, phone, sort_order, created_by, photo_data, photo_mime_type)
+       VALUES ($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''),$7,$8,$9,$10)
+       RETURNING id, department_id, user_id, name, designation, email, phone, photo_mime_type, sort_order, is_active, updated_at`,
+      [departmentId, input.userId ?? null, name, designation, email, phone, input.sortOrder, req.authUser!.id, req.file?.buffer ?? null, req.file?.mimetype ?? null],
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === '23505') throw new AppError(409, 'COORDINATOR_CONTACT_EXISTS', 'This coordinator is already linked as a contact for this department.');
+    throw err;
+  }
   res.status(201).json({ success: true, data: result.rows[0] });
 }));
 
