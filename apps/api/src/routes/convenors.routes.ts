@@ -47,17 +47,20 @@ convenorsRouter.get('/accounts', requireAnyPermission([PERMISSIONS.DEPARTMENTS_C
   const user = req.authUser!;
   const result = await req.db.query(
     `SELECT DISTINCT ON (u.id, d.id) u.id, u.full_name, u.email,
-            COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number, r.code AS role_code,
-            r.name AS role_name, d.id AS department_id, d.name AS department_name
-     FROM department_assignments da
-     JOIN users u ON u.id = da.user_id AND u.status = 'ACTIVE'
+            COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number,
+            CASE WHEN ur.code = 'SUPER_ADMIN' THEN ur.code ELSE ar.code END AS role_code,
+            CASE WHEN ur.code = 'SUPER_ADMIN' THEN ur.name ELSE ar.name END AS role_name,
+            d.id AS department_id, d.name AS department_name
+     FROM departments d
+     CROSS JOIN users u
+     JOIN roles ur ON ur.id = u.role_id
+     LEFT JOIN department_assignments da ON da.user_id = u.id AND da.department_id = d.id AND da.is_active = TRUE
+     LEFT JOIN roles ar ON ar.id = da.role_id
      LEFT JOIN volunteers v ON v.user_id = u.id
-     JOIN roles r ON r.id = da.role_id
-     JOIN departments d ON d.id = da.department_id AND d.status = 'ACTIVE'
-     WHERE da.is_active = TRUE
-       AND r.code IN ('DEPARTMENT_ADMIN', 'DEPARTMENT_LEADER', 'JOINT_SECRETARY')
-       AND ($1::boolean OR da.department_id = ANY($2::uuid[]))
-     ORDER BY u.id, d.id, r.hierarchy_rank, u.full_name`,
+     WHERE d.status = 'ACTIVE' AND u.status = 'ACTIVE'
+       AND (ur.code = 'SUPER_ADMIN' OR ar.code IN ('DEPARTMENT_ADMIN', 'DEPARTMENT_LEADER', 'JOINT_SECRETARY'))
+       AND ($1::boolean OR d.id = ANY($2::uuid[]))
+     ORDER BY u.id, d.id, COALESCE(ar.hierarchy_rank, ur.hierarchy_rank), u.full_name`,
     [isSuperAdmin(user), user.departmentIds],
   );
   res.json({ success: true, data: result.rows });
@@ -106,18 +109,25 @@ convenorsRouter.post('/', requireAnyPermission([PERMISSIONS.DEPARTMENTS_CREATE_E
   let email = input.email ?? '';
   let phone = input.phone ?? '';
   if (input.userId) {
-    const account = await req.db.query<{ full_name: string; email: string; mobile_number: string | null; role_name: string }>(
-      `SELECT u.full_name, u.email, COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number, r.name AS role_name
-       FROM department_assignments da JOIN users u ON u.id=da.user_id LEFT JOIN volunteers v ON v.user_id=u.id JOIN roles r ON r.id=da.role_id
-       WHERE da.user_id=$1 AND da.department_id=$2 AND da.is_active=TRUE AND u.status='ACTIVE'
-         AND r.code IN ('DEPARTMENT_ADMIN','DEPARTMENT_LEADER','JOINT_SECRETARY') LIMIT 1`,
+    const account = await req.db.query<{ full_name: string; email: string; mobile_number: string | null; role_name: string; role_code: string }>(
+      `SELECT u.full_name, u.email, COALESCE(NULLIF(u.mobile_number, ''), NULLIF(v.mobile_number, '')) AS mobile_number,
+              CASE WHEN ur.code = 'SUPER_ADMIN' THEN ur.name ELSE ar.name END AS role_name,
+              CASE WHEN ur.code = 'SUPER_ADMIN' THEN ur.code ELSE ar.code END AS role_code
+       FROM users u
+       JOIN roles ur ON ur.id = u.role_id
+       LEFT JOIN department_assignments da ON da.user_id = u.id AND da.department_id = $2 AND da.is_active = TRUE
+       LEFT JOIN roles ar ON ar.id = da.role_id
+       LEFT JOIN volunteers v ON v.user_id = u.id
+       WHERE u.id = $1 AND u.status = 'ACTIVE'
+         AND (ur.code = 'SUPER_ADMIN' OR ar.code IN ('DEPARTMENT_ADMIN','DEPARTMENT_LEADER','JOINT_SECRETARY'))
+       LIMIT 1`,
       [input.userId, departmentId],
     );
     if (!account.rows[0]) throw new AppError(400, 'INVALID_COORDINATOR', 'Choose an active coordinator assigned to this department.');
     name = account.rows[0].full_name;
     designation = account.rows[0].role_name;
     email = account.rows[0].email;
-    phone = account.rows[0].mobile_number ?? '';
+    phone = input.phone ?? account.rows[0].mobile_number ?? '';
   }
   let result;
   try {

@@ -1314,6 +1314,8 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const coordinator = coordinatorAccounts.body.data.find((account: { email: string }) => account.email === 'comm.admin@kristujayanti.com');
     expect(coordinator).toBeDefined();
     expect(coordinator.password_hash).toBeUndefined();
+    const superAdminAccount = coordinatorAccounts.body.data.find((account: { role_code: string; department_id: string }) => account.role_code === 'SUPER_ADMIN' && account.department_id === commDeptId);
+    expect(superAdminAccount).toBeDefined();
     const linked = await client.post('/api/v1/convenors', {
       departmentId: commDeptId,
       userId: coordinator.id,
@@ -1323,6 +1325,20 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     }, commAdminToken);
     expect(linked.status).toBe(201);
     expect(linked.body.data).toMatchObject({ name: coordinator.full_name, email: coordinator.email, phone: coordinator.mobile_number });
+    const linkedSuperAdmin = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId,
+      userId: superAdminAccount.id,
+      name: 'untrusted client value',
+      designation: 'untrusted client value',
+      phone: '555-0101',
+    }, commAdminToken);
+    expect(linkedSuperAdmin.status).toBe(201);
+    expect(linkedSuperAdmin.body.data).toMatchObject({
+      user_id: superAdminAccount.id,
+      name: superAdminAccount.full_name,
+      designation: superAdminAccount.role_name,
+      phone: '555-0101',
+    });
     const duplicateLink = await client.post('/api/v1/convenors', {
       departmentId: commDeptId, userId: coordinator.id, name: coordinator.full_name, designation: coordinator.role_name,
     }, commAdminToken);
@@ -1399,6 +1415,8 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const removedManual = await client.delete(`/api/v1/convenors/${created.body.data.id}`, commAdminToken);
     expect(removedManual.status).toBe(200);
     expect((await db.query('SELECT id FROM department_convenors WHERE id = $1', [created.body.data.id])).rows).toHaveLength(0);
+    expect((await client.delete(`/api/v1/convenors/${linkedSuperAdmin.body.data.id}`, commAdminToken)).status).toBe(200);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [superAdminAccount.id])).rows).toHaveLength(1);
   });
 
   it('8e. Explicit registration batches win over inferred years and archived batches reject applications', async () => {
