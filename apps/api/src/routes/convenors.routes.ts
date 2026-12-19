@@ -1,6 +1,6 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { PERMISSIONS } from '@yrc/shared';
+import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { assertDepartmentAccess, isSuperAdmin, requireAnyPermission, requireAuth } from '../middleware/auth.js';
 import { memoryUpload, verifyMagicBytes } from '../middleware/upload.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
@@ -20,9 +20,29 @@ const profileInput = z.object({
 });
 const imageMimeTypes = new Set(['image/jpeg', 'image/png']);
 
+async function volunteerContactDepartmentIds(req: Request): Promise<string[]> {
+  const result = await req.db.query<{ department_id: string }>(
+    `WITH volunteer_department AS (
+       SELECT v.department_id FROM volunteers v WHERE v.user_id = $1
+     ), shared_departments AS (
+       SELECT shared.department_id
+       FROM volunteer_department own
+       JOIN department_access_group_members own_group ON own_group.department_id = own.department_id
+       JOIN department_access_group_members shared ON shared.group_code = own_group.group_code
+       WHERE own_group.group_code = 'CA_CSTD_LEADERSHIP'
+     )
+     SELECT department_id FROM volunteer_department
+     UNION
+     SELECT department_id FROM shared_departments`,
+    [req.authUser!.id],
+  );
+  return result.rows.map((row) => row.department_id);
+}
+
 // Authenticated users may view active university-wide coordinator details in the Convenors directory.
 // Account management endpoints remain permission and department scoped below.
 convenorsRouter.get('/leadership', asyncHandler(async (req, res) => {
+  const volunteerDeptIds = req.authUser!.role === ROLES.VOLUNTEER ? await volunteerContactDepartmentIds(req) : null;
   const result = await req.db.query(
     `SELECT da.id, da.user_id, u.full_name, u.email, u.status AS user_status,
             r.code AS role_code, r.name AS role_name,
@@ -38,7 +58,9 @@ convenorsRouter.get('/leadership', asyncHandler(async (req, res) => {
      LEFT JOIN academic_batches ab ON ab.id = v.batch_id
      WHERE da.is_active = TRUE
        AND r.code IN ('DEPARTMENT_ADMIN', 'DEPARTMENT_LEADER', 'JOINT_SECRETARY')
+       AND ($1::uuid[] IS NULL OR d.id = ANY($1::uuid[]))
      ORDER BY r.hierarchy_rank, u.full_name, d.name`,
+    [volunteerDeptIds],
   );
   res.json({ success: true, data: result.rows });
 }));
@@ -69,8 +91,15 @@ convenorsRouter.get('/accounts', requireAnyPermission([PERMISSIONS.DEPARTMENTS_C
 convenorsRouter.get('/', asyncHandler(async (req, res) => {
   const user = req.authUser!;
   const askedDepartment = req.query.departmentId ? z.string().uuid().parse(req.query.departmentId) : undefined;
-  // Convenors is a university-wide read directory for every authenticated account.
-  const deptIds = askedDepartment ? [askedDepartment] : null;
+  const volunteerDeptIds = user.role === ROLES.VOLUNTEER ? await volunteerContactDepartmentIds(req) : null;
+  if (volunteerDeptIds && askedDepartment && !volunteerDeptIds.includes(askedDepartment)) {
+    throw new AppError(403, 'DEPARTMENT_ISOLATION_VIOLATION', 'Access denied: contacts belong to another department.');
+  }
+  // Volunteers are scoped to their own department and its configured shared group.
+  // Existing management roles retain the directory behavior they already have.
+  const deptIds = volunteerDeptIds
+    ? (askedDepartment ? [askedDepartment] : volunteerDeptIds)
+    : (askedDepartment ? [askedDepartment] : null);
   const showInactive = isSuperAdmin(user) && req.query.includeInactive === 'true';
   const result = await req.db.query(
     `SELECT c.id, c.department_id, c.user_id, c.name, c.designation, c.email, c.phone,
@@ -89,6 +118,10 @@ convenorsRouter.get('/:id/photo', asyncHandler(async (req, res) => {
     `SELECT department_id, photo_data, photo_mime_type, is_active FROM department_convenors WHERE id = $1`, [id],
   );
   const row = result.rows[0];
+  if (row && req.authUser!.role === ROLES.VOLUNTEER) {
+    const allowedDepartmentIds = await volunteerContactDepartmentIds(req);
+    if (!allowedDepartmentIds.includes(row.department_id)) throw new AppError(404, 'NOT_FOUND', 'Convenor photo not found.');
+  }
   if (!row || (!row.is_active && !isSuperAdmin(req.authUser!))) throw new AppError(404, 'NOT_FOUND', 'Convenor photo not found.');
   if (!row.photo_data || !row.photo_mime_type) throw new AppError(404, 'NOT_FOUND', 'Convenor photo not found.');
   res.setHeader('Content-Type', row.photo_mime_type);

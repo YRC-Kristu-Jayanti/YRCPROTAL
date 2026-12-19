@@ -1357,11 +1357,35 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(created.status).toBe(201);
     expect(created.body.data.updated_at).toBeTruthy();
 
+    const caDepartment = await db.query<{ id: string }>(`SELECT id FROM departments WHERE code = 'CA'`);
+    expect(caDepartment.rows[0]).toBeDefined();
+    const csContact = await client.post('/api/v1/convenors', {
+      departmentId: csDeptId, name: 'Computational Studies Contact', designation: 'Department Leader', phone: '9000000002', email: 'cs-contact@example.test',
+    }, csAdminToken);
+    const caContact = await client.post('/api/v1/convenors', {
+      departmentId: caDepartment.rows[0].id, name: 'Computer Applications Contact', designation: 'Joint Secretary', phone: '9000000003', email: 'ca-contact@example.test',
+    }, superAdminToken);
+    expect(csContact.status).toBe(201);
+    expect(caContact.status).toBe(201);
+
+    // The volunteer's own department determines the result; CA and CS share
+    // the departments configured in department_access_group_members.
+    await db.query('UPDATE volunteers SET department_id = $1 WHERE id = $2', [csDeptId, vol2027Id]);
+    const csVolunteerContacts = await client.get('/api/v1/convenors', vol2027Token);
+    expect(csVolunteerContacts.body.data.map((contact: { id: string }) => contact.id)).toEqual(expect.arrayContaining([csContact.body.data.id, caContact.body.data.id]));
+    expect(csVolunteerContacts.body.data).toContainEqual(expect.objectContaining({ id: csContact.body.data.id, phone: '9000000002', email: 'cs-contact@example.test' }));
+    expect(csVolunteerContacts.body.data).toContainEqual(expect.objectContaining({ id: caContact.body.data.id, phone: '9000000003', email: 'ca-contact@example.test' }));
+    expect(csVolunteerContacts.body.data.map((contact: { id: string }) => contact.id)).not.toContain(created.body.data.id);
+    expect((await client.get(`/api/v1/convenors?departmentId=${commDeptId}`, vol2027Token)).status).toBe(403);
+    await db.query('UPDATE volunteers SET department_id = $1 WHERE id = $2', [commDeptId, vol2027Id]);
+
     const volunteerContacts = await client.get('/api/v1/convenors', vol2027Token);
     expect(volunteerContacts.status).toBe(200);
     expect(volunteerContacts.body.data).toContainEqual(
       expect.objectContaining({ id: created.body.data.id, updated_at: created.body.data.updated_at, phone: null }),
     );
+    expect(volunteerContacts.body.data.map((contact: { id: string }) => contact.id)).not.toContain(csContact.body.data.id);
+    expect(volunteerContacts.body.data.map((contact: { id: string }) => contact.id)).not.toContain(caContact.body.data.id);
     const publicContact = volunteerContacts.body.data.find((contact: { id: string }) => contact.id === linked.body.data.id);
     expect(publicContact).toMatchObject({ name: coordinator.full_name, designation: coordinator.role_name, email: coordinator.email, phone: coordinator.mobile_number });
 
