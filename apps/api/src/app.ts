@@ -152,8 +152,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
     try {
       await req.db.query('SELECT 1');
       // Keep this in sync with the latest schema required by the application.
-      // Migration 016 adds Blood Connect blood-group and contact-consent fields.
-      const requiredMigration = '016_blood_connect_blood_groups.sql';
+      // Migration 018 adds the coordinator account link used by contact management and account deletion.
+      const requiredMigration = '018_link_contacts_to_coordinator_accounts.sql';
       const migration = await req.db.query<{ filename: string }>(
         `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
         [requiredMigration],
