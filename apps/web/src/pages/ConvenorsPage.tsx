@@ -30,6 +30,8 @@ export function ConvenorsPage() {
   const [volunteers, setVolunteers] = useState<Volunteer[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [removingAssignmentId, setRemovingAssignmentId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<ConvenorProfile | null>(null);
   const [assignOpen, setAssignOpen] = useState(false);
@@ -49,6 +51,8 @@ export function ConvenorsPage() {
   const canManage = hasPermission(PERMISSIONS.DEPARTMENTS_CREATE_EDIT)
     || hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED);
   const isSuperAdmin = user?.role === ROLES.SUPER_ADMIN;
+  const canRemoveAssignment = (item: Assignment) => canManage
+    && (isSuperAdmin || Boolean(user?.departmentIds.includes(item.departmentId)));
 
   const loadDirectory = async () => {
     setLoading(true);
@@ -174,12 +178,26 @@ export function ConvenorsPage() {
 
   const handleRevoke = async (item: Assignment) => {
     if (!window.confirm(`Remove ${designation(item.role_code)} assignment for ${item.full_name} in ${item.departmentName}?`)) return;
+    setRemovingAssignmentId(item.id);
+    setError(null);
+    setSuccess(null);
     try {
       await api.delete(`/departments/${item.departmentId}/assignments/${item.id}`);
-      setSelected(null);
-      await loadDirectory();
+      setProfiles((current) => current.flatMap((profile) => {
+        if (profile.userId !== item.user_id) return [profile];
+        const assignments = profile.assignments.filter((assignment) => assignment.id !== item.id);
+        return assignments.length ? [{ ...profile, assignments }] : [];
+      }));
+      setSelected((current) => {
+        if (!current || current.userId !== item.user_id) return current;
+        const assignments = current.assignments.filter((assignment) => assignment.id !== item.id);
+        return assignments.length ? { ...current, assignments } : null;
+      });
+      setSuccess(`${designation(item.role_code)} assignment for ${item.full_name} in ${item.departmentName} was removed. Their account was not deleted.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to remove this assignment.');
+    } finally {
+      setRemovingAssignmentId(null);
     }
   };
 
@@ -212,6 +230,7 @@ export function ConvenorsPage() {
       </GlassCard>
 
       {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><span>{error}</span><button type="button" onClick={() => { void loadDirectory(); void loadContacts(); }} className="underline underline-offset-2">Retry</button></div>}
+      {success && <div role="status" className="rounded-xl border border-emerald-400/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{success}</div>}
 
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />University-wide directory</div>
@@ -229,7 +248,7 @@ export function ConvenorsPage() {
                   <StatusBadge status={profile.status} />
                 </div>
                 <h3 className="mt-4 font-display text-lg font-bold text-white">{profile.name}</h3>
-                <p className="mt-1 text-xs leading-relaxed text-amber-200">{profile.assignments.map((a) => designation(a.role_code)).join(' · ')}</p>
+                <div className="mt-2 space-y-2">{profile.assignments.map((assignment) => <div key={assignment.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[.07] bg-white/[.025] px-2.5 py-2"><p className="text-xs leading-relaxed text-amber-200">{designation(assignment.role_code)} · {assignment.departmentName}</p>{canRemoveAssignment(assignment) && <button type="button" disabled={removingAssignmentId === assignment.id} onClick={() => void handleRevoke(assignment)} className="rounded-md border border-rose-400/20 px-2.5 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-400/10 disabled:opacity-50" aria-label={`Remove ${designation(assignment.role_code)} assignment for ${assignment.full_name} in ${assignment.departmentName}`}>{removingAssignmentId === assignment.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div>
                 <div className="mt-4 space-y-2 border-t border-white/[.08] pt-4">
                   {[...new Set(profile.assignments.map((a) => a.departmentName))].map((department) => <div key={department} className="flex items-center gap-2 text-xs text-zinc-300"><Building2 className="h-3.5 w-3.5 text-rose-300" />{department}</div>)}
                   <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`mailto:${profile.email}`}><Mail className="h-3.5 w-3.5" />{profile.email}</a>
@@ -244,7 +263,7 @@ export function ConvenorsPage() {
           <div className="flex items-center gap-4"><div className="grid h-16 w-16 place-items-center rounded-2xl border border-white/10 bg-white/[.05] font-display text-xl font-bold text-white">{selected.name.split(/\s+/).slice(0,2).map((s) => s[0]).join('').toUpperCase()}</div><div><h3 className="font-display text-xl font-bold text-white">{selected.name}</h3><p className="mt-1 text-sm text-amber-200">{selected.assignments.map((a) => designation(a.role_code)).join(' · ')}</p></div></div>
           <div className="grid gap-3 sm:grid-cols-2"><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Email</p><a href={`mailto:${selected.email}`} className="mt-1 block break-all text-sm text-zinc-200">{selected.email}</a></div>{selected.phone && <div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Phone</p><a href={`tel:${selected.phone}`} className="mt-1 block text-sm text-zinc-200">{selected.phone}</a></div>}<div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Account status</p><div className="mt-1"><StatusBadge status={selected.status} /></div></div>
             {selected.volunteer && <><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Academic batch</p><p className="mt-1 text-sm text-zinc-200">{selected.volunteer.batch_code} · {selected.volunteer.course}</p></div><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Registration number</p><p className="mt-1 font-mono text-sm text-zinc-200">{selected.volunteer.registration_number}</p></div></>}</div>
-          <div><p className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Responsibilities</p><div className="space-y-2">{selected.assignments.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.08] bg-white/[.025] p-3"><div><p className="text-sm font-medium text-white">{designation(item.role_code)}</p><p className="mt-1 text-xs text-zinc-400">{item.departmentName}</p></div>{canManage && <button type="button" onClick={() => void handleRevoke(item)} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/15 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-400/10"><Trash2 className="h-3.5 w-3.5" />Remove assignment</button>}</div>)}</div></div>
+          <div><p className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Responsibilities</p><div className="space-y-2">{selected.assignments.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.08] bg-white/[.025] p-3"><div><p className="text-sm font-medium text-white">{designation(item.role_code)}</p><p className="mt-1 text-xs text-zinc-400">{item.departmentName}</p></div>{canRemoveAssignment(item) && <button type="button" disabled={removingAssignmentId === item.id} onClick={() => void handleRevoke(item)} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/15 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-400/10 disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />{removingAssignmentId === item.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div></div>
         </div>}
       </Modal>
 

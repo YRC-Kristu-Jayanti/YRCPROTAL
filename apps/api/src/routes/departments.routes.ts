@@ -307,21 +307,51 @@ departmentsRouter.delete(
       throw new AppError(403, 'FORBIDDEN', 'Only Super Admin can remove Department Administrators.');
     }
 
-    await req.db.query(
-      `UPDATE department_assignments SET is_active = FALSE, revoked_at = NOW() WHERE id = $1`,
-      [assignmentId],
-    );
-    await req.db.query(`UPDATE users SET token_version = token_version + 1 WHERE id = $1`, [
-      existing.rows[0].user_id,
-    ]);
+    await req.db.withTransaction(async (tx) => {
+      await tx.query(
+        `UPDATE department_assignments SET is_active = FALSE, revoked_at = NOW() WHERE id = $1`,
+        [assignmentId],
+      );
 
-    await recordAuditLog(req.db, {
-      actorUserId: req.authUser!.id,
-      action: 'DEPARTMENT_ROLE_REVOKED',
-      entityType: 'department_assignment',
-      entityId: assignmentId,
-      metadata: { departmentId: deptId },
-      req,
+      const account = await tx.query<{ role_id: string; role_code: string; has_volunteer_profile: boolean }>(
+        `SELECT u.role_id, r.code AS role_code,
+                EXISTS (SELECT 1 FROM volunteers v WHERE v.user_id = u.id) AS has_volunteer_profile
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1 FOR UPDATE OF u`,
+        [existing.rows[0].user_id],
+      );
+      const currentAccount = account.rows[0];
+      let nextRoleId = currentAccount.role_id;
+      if (currentAccount.role_code !== ROLES.SUPER_ADMIN) {
+        const remainingAssignment = await tx.query<{ role_id: string }>(
+          `SELECT da.role_id
+           FROM department_assignments da JOIN roles r ON r.id = da.role_id
+           WHERE da.user_id = $1 AND da.is_active = TRUE
+           ORDER BY r.hierarchy_rank ASC
+           LIMIT 1`,
+          [existing.rows[0].user_id],
+        );
+        if (remainingAssignment.rows[0]) {
+          nextRoleId = remainingAssignment.rows[0].role_id;
+        } else if (currentAccount.has_volunteer_profile) {
+          const volunteerRole = await tx.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [ROLES.VOLUNTEER]);
+          nextRoleId = volunteerRole.rows[0].id;
+        }
+      }
+
+      await tx.query(
+        `UPDATE users SET role_id = $2, token_version = token_version + 1 WHERE id = $1`,
+        [existing.rows[0].user_id, nextRoleId],
+      );
+
+      await recordAuditLog(tx, {
+        actorUserId: req.authUser!.id,
+        action: 'DEPARTMENT_ROLE_REVOKED',
+        entityType: 'department_assignment',
+        entityId: assignmentId,
+        metadata: { departmentId: deptId },
+        req,
+      });
     });
 
     res.json({ success: true, message: 'Department assignment revoked.' });
