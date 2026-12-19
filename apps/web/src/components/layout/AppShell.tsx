@@ -60,6 +60,20 @@ export function AppShell() {
   }, [location.pathname]);
 
   useEffect(() => {
+    if (!mobileOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileOpen(false);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [mobileOpen]);
+
+  useEffect(() => {
     let active = true;
     api
       .get<Array<{ is_read: boolean }>>('/announcements')
@@ -310,14 +324,14 @@ export function AppShell() {
             </div>
             {navItems.map((item, index) => {
               const group = item.to === '/dashboard' ? 'Workspace'
-                : ['/departments', '/volunteers'].includes(item.to) ? 'Community'
+                : ['/departments', '/volunteers', '/convenors'].includes(item.to) ? 'Community'
                 : ['/events', '/attendance', '/qr-scanner'].includes(item.to) ? 'Operations'
                 : ['/batches', '/semesters', '/eligibility', '/credit-requirements'].includes(item.to) ? 'Academic'
                 : ['/announcements', '/reports'].includes(item.to) ? 'Insights'
                 : 'Administration';
               const previous = index > 0 ? navItems[index - 1] : null;
               const previousGroup = previous ? (previous.to === '/dashboard' ? 'Workspace'
-                : ['/departments', '/volunteers'].includes(previous.to) ? 'Community'
+                : ['/departments', '/volunteers', '/convenors'].includes(previous.to) ? 'Community'
                 : ['/events', '/attendance', '/qr-scanner'].includes(previous.to) ? 'Operations'
                 : ['/batches', '/semesters', '/eligibility'].includes(previous.to) ? 'Academic'
                 : ['/announcements', '/reports'].includes(previous.to) ? 'Insights' : 'Administration') : '';
@@ -354,6 +368,7 @@ export function AppShell() {
                 animate={{ x: 0 }}
                 exit={{ x: -260 }}
                 onClick={(e) => e.stopPropagation()}
+                aria-label="Mobile navigation"
                 className="w-72 h-full glass-mirror p-4 overflow-y-auto space-y-1"
               >
                 <div className="flex items-center justify-between pb-3 mb-3 border-b border-white/10">
@@ -373,6 +388,7 @@ export function AppShell() {
                   <NavLink
                     key={item.to}
                     to={item.to}
+                    onClick={() => setMobileOpen(false)}
                     className={({ isActive }) =>
                       `flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium ${
                         isActive
