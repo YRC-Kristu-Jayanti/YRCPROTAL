@@ -1943,4 +1943,58 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(departmentDashboard.body.data.volunteersRequiringAttention
       .filter((volunteer: { id: string }) => volunteer.id === vol2026Id)).toHaveLength(1);
   });
+
+  it('8j. Removing a student convenor revokes only the assignment and preserves the volunteer account', async () => {
+    const before = await db.query<{ user_id: string; email: string; token_version: number }>(
+      `SELECT u.id AS user_id, u.email, u.token_version
+       FROM volunteers v JOIN users u ON u.id = v.user_id
+       WHERE v.registration_number = '27BTEST998'`,
+    );
+    expect(before.rows).toHaveLength(1);
+    const user = before.rows[0];
+
+    const assigned = await client.post(`/api/v1/departments/${commDeptId}/assignments`, {
+      email: user.email,
+      roleCode: 'DEPARTMENT_LEADER',
+      accountMode: 'existing',
+    }, superAdminToken);
+    expect(assigned.status).toBe(201);
+    const assignment = await db.query<{ id: string }>(
+      `SELECT id FROM department_assignments
+       WHERE user_id = $1 AND department_id = $2 AND is_active = TRUE`,
+      [user.user_id, commDeptId],
+    );
+    expect(assignment.rows).toHaveLength(1);
+
+    const refreshedStudentSession = await client.post('/api/v1/auth/login', {
+      email: user.email,
+      password: 'Volunteer@123',
+    });
+    expect(refreshedStudentSession.status).toBe(200);
+    expect((await client.delete(`/api/v1/departments/${commDeptId}/assignments/${assignment.rows[0].id}`, refreshedStudentSession.body.data.accessToken)).status).toBe(403);
+
+    const coordinatorSession = await client.post('/api/v1/auth/login', {
+      email: 'comm.admin@kristujayanti.com',
+      password: 'Password@123',
+    });
+    expect(coordinatorSession.status).toBe(200);
+    const removed = await client.delete(`/api/v1/departments/${commDeptId}/assignments/${assignment.rows[0].id}`, coordinatorSession.body.data.accessToken);
+    expect(removed.status).toBe(200);
+    expect(removed.body.message).toBe('Department assignment revoked.');
+
+    const after = await db.query<{ user_id: string; volunteer_id: string; role_code: string; assignment_active: boolean; token_version: number }>(
+      `SELECT u.id AS user_id, v.id AS volunteer_id, r.code AS role_code,
+              da.is_active AS assignment_active, u.token_version
+       FROM users u
+       JOIN volunteers v ON v.user_id = u.id
+       JOIN roles r ON r.id = u.role_id
+       JOIN department_assignments da ON da.user_id = u.id AND da.id = $2
+       WHERE u.id = $1`,
+      [user.user_id, assignment.rows[0].id],
+    );
+    expect(after.rows).toHaveLength(1);
+    expect(after.rows[0]).toMatchObject({ user_id: user.user_id, role_code: 'VOLUNTEER', assignment_active: false });
+    expect(after.rows[0].volunteer_id).toBeTruthy();
+    expect(after.rows[0].token_version).toBeGreaterThan(user.token_version);
+  });
 });
