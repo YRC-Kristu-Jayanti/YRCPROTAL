@@ -150,6 +150,24 @@ export function ConvenorsPage() {
     return profiles.filter((p) => [p.name, p.email, ...p.assignments.map((a) => a.departmentName), ...p.assignments.map((a) => designation(a.role_code))].some((s) => s.toLowerCase().includes(query)));
   }, [profiles, search]);
 
+  const departmentGroups = useMemo(() => {
+    const grouped = new Map<string, { departmentId: string; departmentName: string; profiles: Map<string, { profile: ConvenorProfile; assignments: Assignment[] }> }>();
+    filteredProfiles.forEach((profile) => profile.assignments.forEach((assignment) => {
+      const group = grouped.get(assignment.departmentId) ?? {
+        departmentId: assignment.departmentId,
+        departmentName: assignment.departmentName,
+        profiles: new Map<string, { profile: ConvenorProfile; assignments: Assignment[] }>(),
+      };
+      const entry = group.profiles.get(profile.id) ?? { profile, assignments: [] };
+      entry.assignments.push(assignment);
+      group.profiles.set(profile.id, entry);
+      grouped.set(assignment.departmentId, group);
+    }));
+    return [...grouped.values()]
+      .map((group) => ({ ...group, profiles: [...group.profiles.values()] }))
+      .sort((a, b) => a.departmentName.localeCompare(b.departmentName));
+  }, [filteredProfiles]);
+
   const candidates = useMemo(() => volunteers.filter((v) => v.department_id === assignment.departmentId), [volunteers, assignment.departmentId]);
 
   const handleAssign = async (event: React.FormEvent) => {
@@ -211,6 +229,39 @@ export function ConvenorsPage() {
       />
 
       <GlassCard>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display font-bold text-white">Department Contacts</h2>
+            <p className="mt-1 text-xs text-zinc-400">Contact convenors across YRC departments.</p>
+          </div>
+          {canManage && <button type="button" onClick={() => openContact()} className={btnPrimaryCls}><Plus className="h-4 w-4" /> Add contact</button>}
+        </div>
+        {contacts.length === 0
+          ? <p className="mt-4 text-sm text-zinc-500">No active department contact cards yet.</p>
+          : <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {contacts.map((contact) => <div key={contact.id} className={`rounded-2xl border p-4 ${contact.is_active ? 'border-white/10 bg-white/[.03]' : 'border-amber-400/15 bg-amber-400/[.03]'}`}>
+              <div className="flex items-start gap-3">
+                <div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-xl border border-white/10 bg-white/[.05] text-sm font-semibold text-amber-200">
+                  {contact.photo_mime_type ? <img src={`/api/v1/convenors/${contact.id}/photo?v=${encodeURIComponent(contact.updated_at)}`} alt="" className="h-full w-full object-cover" /> : contact.name.split(/\s+/).slice(0,2).map((part) => part[0]).join('').toUpperCase()}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-white">{contact.name}</p>
+                  <p className="text-xs text-amber-200">{contact.designation}</p>
+                  <p className="mt-1 text-[11px] text-zinc-500">{contact.department_name}</p>
+                  {contact.email && <a className="mt-2 block break-all text-xs text-zinc-300 hover:text-white" href={`mailto:${contact.email}`}>{contact.email}</a>}
+                  {contact.phone && <div className="mt-2 flex flex-wrap gap-2 text-xs">
+                    <a className="rounded-lg border border-white/10 px-2.5 py-1.5 text-zinc-200 hover:text-white" href={`tel:${contact.phone}`}>Call {contact.phone}</a>
+                    <a className="rounded-lg border border-emerald-400/20 px-2.5 py-1.5 text-emerald-200 hover:text-white" href={`https://wa.me/${contact.phone.replace(/\D/g, '')}`} target="_blank" rel="noreferrer">WhatsApp</a>
+                  </div>}
+                </div>
+              </div>
+              {canManage && <div className="mt-3 flex gap-2 border-t border-white/[.06] pt-3">
+                <button type="button" onClick={() => openContact(contact)} className={btnSecondaryCls}>Edit</button>
+                {contact.is_active && <button type="button" onClick={() => void hideContact(contact)} className="rounded-xl border border-rose-400/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-400/10">Hide</button>}
+              </div>}
+            </div>)}
+          </div>}
+
         <div className="mt-6 border-t border-white/[.08] pt-5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div><h3 className="font-display font-bold text-white">Student Convenors</h3><p className="mt-1 text-xs text-zinc-400">Current student leadership assignments appear here with their authorized Remove action.</p></div>
@@ -218,11 +269,13 @@ export function ConvenorsPage() {
           </div>
           {error && <div role="alert" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><span>{error}</span><button type="button" onClick={() => { void loadDirectory(); void loadContacts(); }} className="underline underline-offset-2">Retry</button></div>}
           {success && <div role="status" className="mt-4 rounded-xl border border-emerald-400/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{success}</div>}
-          <div className="mt-4 flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />University-wide directory</div>
+          <div className="mt-4 flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />{profiles.length} student convenors across {departmentGroups.length} departments</div>
           {loading ? <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Loading convenors">{[0,1,2].map((i) => <div key={i} className="glass-panel h-52 animate-pulse rounded-2xl" />)}</div>
-            : filteredProfiles.length === 0 && !error ? <div className="mt-4 rounded-2xl border border-white/[.07] p-8 text-center"><div className="mx-auto mb-3 grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[.04] text-zinc-500"><UserRound className="h-5 w-5" /></div><h4 className="font-display text-lg font-semibold text-white">{search ? 'No matching convenors' : 'No student leadership assignments yet'}</h4><p className="mx-auto mt-2 max-w-lg text-sm text-zinc-400">{search ? 'Try a different name, designation or department.' : canManage ? 'Assign a volunteer to a Department Leader or Joint Secretary responsibility to publish their profile here.' : 'Current department assignments will appear here when they are made.'}</p>{canManage && !search && <Link to="/departments" className={`${btnSecondaryCls} mt-5`}>Open department governance</Link>}</div>
-            : filteredProfiles.length === 0 ? null
-            : <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">{filteredProfiles.map((profile) => <GlassCard key={profile.id} className="group overflow-hidden p-0">
+            : departmentGroups.length === 0 && !error ? <div className="mt-4 rounded-2xl border border-white/[.07] p-8 text-center"><div className="mx-auto mb-3 grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[.04] text-zinc-500"><UserRound className="h-5 w-5" /></div><h4 className="font-display text-lg font-semibold text-white">{search ? 'No matching convenors' : 'No student leadership assignments yet'}</h4><p className="mx-auto mt-2 max-w-lg text-sm text-zinc-400">{search ? 'Try a different name, designation or department.' : canManage ? 'Assign a volunteer to a Department Leader or Joint Secretary responsibility to publish their profile here.' : 'Current department assignments will appear here when they are made.'}</p>{canManage && !search && <Link to="/departments" className={`${btnSecondaryCls} mt-5`}>Open department governance</Link>}</div>
+            : departmentGroups.length === 0 ? null
+            : <div className="mt-4 space-y-6">{departmentGroups.map((group) => <section key={group.departmentId} aria-labelledby={`department-${group.departmentId}`}>
+              <h4 id={`department-${group.departmentId}`} className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-[.14em] text-amber-200"><Building2 className="h-4 w-4" />{group.departmentName}</h4>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">{group.profiles.map(({ profile, assignments }) => <GlassCard key={`${group.departmentId}-${profile.id}`} className="group overflow-hidden p-0">
                 <div className="h-1 bg-gradient-to-r from-[#C8102E] via-[#e84a5f] to-[#F59E0B]" />
                 <div className="p-5 sm:p-6">
                   <div className="flex items-start justify-between gap-4">
@@ -230,15 +283,16 @@ export function ConvenorsPage() {
                     <StatusBadge status={profile.status} />
                   </div>
                   <h4 className="mt-4 font-display text-lg font-bold text-white">{profile.name}</h4>
-                  <div className="mt-2 space-y-2">{profile.assignments.map((assignment) => <div key={assignment.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[.07] bg-white/[.025] px-2.5 py-2"><p className="text-xs leading-relaxed text-amber-200">{designation(assignment.role_code)} · {assignment.departmentName}</p>{canRemoveAssignment(assignment) && <button type="button" disabled={removingAssignmentId === assignment.id} onClick={() => void handleRevoke(assignment)} className="rounded-md border border-rose-400/30 bg-rose-400/[.08] px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-400/15 disabled:opacity-50" aria-label={`Remove ${designation(assignment.role_code)} assignment for ${assignment.full_name} in ${assignment.departmentName}`}>{removingAssignmentId === assignment.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div>
+                  <div className="mt-2 space-y-2">{assignments.map((assignment) => <div key={assignment.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[.07] bg-white/[.025] px-2.5 py-2"><p className="text-xs leading-relaxed text-amber-200">{designation(assignment.role_code)}</p>{canRemoveAssignment(assignment) && <button type="button" disabled={removingAssignmentId === assignment.id} onClick={() => void handleRevoke(assignment)} className="rounded-md border border-rose-400/30 bg-rose-400/[.08] px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-400/15 disabled:opacity-50" aria-label={`Remove ${designation(assignment.role_code)} assignment for ${assignment.full_name} in ${assignment.departmentName}`}>{removingAssignmentId === assignment.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div>
                   <div className="mt-4 space-y-2 border-t border-white/[.08] pt-4">
-                    {[...new Set(profile.assignments.map((a) => a.departmentName))].map((department) => <div key={department} className="flex items-center gap-2 text-xs text-zinc-300"><Building2 className="h-3.5 w-3.5 text-rose-300" />{department}</div>)}
+                    <div className="flex items-center gap-2 text-xs text-zinc-300"><Building2 className="h-3.5 w-3.5 text-rose-300" />{group.departmentName}</div>
                     <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`mailto:${profile.email}`}><Mail className="h-3.5 w-3.5" />{profile.email}</a>
                     {profile.phone && <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`tel:${profile.phone}`}><Phone className="h-3.5 w-3.5" />{profile.phone}</a>}
                   </div>
                   <button type="button" onClick={() => setSelected(profile)} className={`${btnSecondaryCls} mt-5 w-full py-2 text-xs`}>View leadership profile</button>
                 </div>
-              </GlassCard>)}</div>}
+              </GlassCard>)}</div>
+            </section>)}</div>}
         </div>
       </GlassCard>
 
