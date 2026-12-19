@@ -184,7 +184,7 @@ export function App() {
                 </ProtectedRoute>
               }
             />
-            <Route path="blood-connect" element={<ProtectedRoute requiredPermission={[PERMISSIONS.VOLUNTEERS_VIEW_ALL, PERMISSIONS.VOLUNTEERS_VIEW_DEPT]}><BloodConnectPage /></ProtectedRoute>} />
+            <Route path="blood-connect" element={<ProtectedRoute requiredPermission={PERMISSIONS.BLOOD_CONNECT_VIEW}><BloodConnectPage /></ProtectedRoute>} />
             <Route path="profile" element={<ProfilePage />} />
           </Route>
 

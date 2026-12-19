@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { UsersRound } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { ArrowUpRight, UsersRound } from 'lucide-react';
 import { ApiError, api } from '../lib/api';
 import { GlassCard } from './ui/GlassUI';
 
@@ -21,7 +21,7 @@ export function ConvenorSnapshot() {
   return <GlassCard className="overflow-hidden">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="flex items-center gap-3"><div className="rounded-xl border border-amber-300/20 bg-amber-300/[.07] p-2.5 text-amber-200"><UsersRound className="h-4 w-4" /></div><div><p className="text-[10px] font-semibold uppercase tracking-[.16em] text-zinc-500">Department contacts</p><h3 className="mt-0.5 font-display font-bold text-white">Student Convenors</h3></div></div>
-      <Link to="/convenors" className="inline-flex items-center gap-1 text-xs font-medium text-rose-200 hover:text-white">Open directory <ArrowUpRight className="h-3.5 w-3.5" /></Link>
+      <Link to="/convenors" className="rounded-lg border border-white/10 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-white/20 hover:text-white">View full directory</Link>
     </div>
     {!loaded ? <div className="mt-4 h-12 animate-pulse rounded-xl bg-white/[.04]" aria-label="Loading department contacts" />
       : error ? <p role="alert" className="mt-4 text-xs text-rose-200">{error}</p>

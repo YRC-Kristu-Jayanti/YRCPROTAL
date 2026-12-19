@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Building2, Mail, Plus, ShieldAlert, Sparkles, Trash2, UserRound, UsersRound } from 'lucide-react';
+import { Building2, Mail, Plus, Phone, Sparkles, Trash2, UserRound, UsersRound } from 'lucide-react';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, api, apiRequest } from '../lib/api';
@@ -14,10 +14,11 @@ type Volunteer = {
 };
 type Assignment = {
   id: string; user_id: string; full_name: string; email: string; user_status: string;
-  role_code: string; role_name: string; departmentId: string; departmentName: string;
+  role_code: string; role_name: string; departmentId: string; departmentName: string; mobile_number: string | null;
 };
-type ConvenorProfile = { id: string; userId: string; name: string; email: string; status: string; assignments: Assignment[]; volunteer?: Volunteer };
-type DepartmentContact = { id: string; department_id: string; department_name: string; name: string; designation: string; email: string | null; phone: string | null; photo_mime_type: string | null; sort_order: number; is_active: boolean; updated_at: string };
+type ConvenorProfile = { id: string; userId: string; name: string; email: string; phone: string | null; status: string; assignments: Assignment[]; volunteer?: Volunteer };
+type DepartmentContact = { id: string; department_id: string; user_id: string | null; department_name: string; name: string; designation: string; email: string | null; phone: string | null; photo_mime_type: string | null; sort_order: number; is_active: boolean; updated_at: string };
+type CoordinatorAccount = { id: string; full_name: string; email: string; mobile_number: string | null; role_code: string; role_name: string; department_id: string; department_name: string };
 
 const designation = (code: string) => code === ROLES.DEPARTMENT_LEADER ? 'Department Leader'
   : code === ROLES.JOINT_SECRETARY ? 'Department Joint Secretary' : 'Department Administrator';
@@ -37,55 +38,41 @@ export function ConvenorsPage() {
   const [newLeader, setNewLeader] = useState({ fullName: '', email: '', password: '' });
   const [saving, setSaving] = useState(false);
   const [contacts, setContacts] = useState<DepartmentContact[]>([]);
+  const [coordinatorAccounts, setCoordinatorAccounts] = useState<CoordinatorAccount[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
   const [editingContact, setEditingContact] = useState<DepartmentContact | null>(null);
-  const [contactForm, setContactForm] = useState({ departmentId: '', name: '', designation: '', email: '', phone: '', sortOrder: '0' });
+  const [contactForm, setContactForm] = useState({ departmentId: '', userId: '', name: '', designation: '', email: '', phone: '', sortOrder: '0' });
   const contactRequestGeneration = useRef(0);
   const contactEditorGeneration = useRef(0);
 
-  const canRead = true;
   const canManage = hasPermission(PERMISSIONS.DEPARTMENTS_CREATE_EDIT)
     || hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED);
   const isSuperAdmin = user?.role === ROLES.SUPER_ADMIN;
 
   const loadDirectory = async () => {
-    if (!canRead) { setLoading(false); return; }
     setLoading(true);
     setError(null);
     setProfiles([]);
     try {
-      const [allDepartments, studentVolunteers] = await Promise.all([
-        api.get<Department[]>('/departments'),
-        api.get<Volunteer[]>('/volunteers'),
+      const [leadership, allDepartments, studentVolunteers] = await Promise.all([
+        api.get<Array<{ id: string; user_id: string; full_name: string; email: string; user_status: string; role_code: string; role_name: string; department_id: string; department_name: string; mobile_number: string | null; volunteer_id: string | null; registration_number: string | null; course: string | null; batch_code: string | null; batch_name: string | null }>>('/convenors/leadership'),
+        canManage ? api.get<Department[]>('/departments') : Promise.resolve([] as Department[]),
+        canManage ? api.get<Volunteer[]>('/volunteers') : Promise.resolve([] as Volunteer[]),
       ]);
       const scope = isSuperAdmin ? allDepartments : allDepartments.filter((d) => d.isAssignedScope);
       setDepartments(scope);
       setVolunteers(studentVolunteers);
       setAssignment((current) => ({ ...current, departmentId: current.departmentId || scope[0]?.id || '' }));
-      const details = await Promise.allSettled(scope.map((d) => api.get<any>(`/departments/${d.id}`)));
-      const failures = details.filter((result) => result.status === 'rejected').length;
-      if (failures === details.length && failures > 0) {
-        setError('Unable to load leadership assignments from any department. Please retry.');
-        return;
-      }
-      if (failures > 0) {
-        setError('Some departments could not be loaded; the directory is incomplete. Please retry.');
-      }
-      const rows: Assignment[] = [];
-      details.forEach((result, index) => {
-        if (result.status !== 'fulfilled') return;
-        const department = scope[index];
-        for (const item of (result.value.assignments ?? [])) {
-          if (![ROLES.DEPARTMENT_LEADER, ROLES.JOINT_SECRETARY].includes(item.role_code)) continue;
-          rows.push({ ...item, departmentId: department.id, departmentName: department.name });
-        }
-      });
       const grouped = new Map<string, ConvenorProfile>();
-      rows.forEach((row) => {
+      leadership.forEach((source) => {
+        const row: Assignment = { id: source.id, user_id: source.user_id, full_name: source.full_name, email: source.email, user_status: source.user_status,
+          role_code: source.role_code, role_name: source.role_name, departmentId: source.department_id, departmentName: source.department_name, mobile_number: source.mobile_number };
         const profile = grouped.get(row.user_id) ?? {
           id: row.user_id, userId: row.user_id, name: row.full_name, email: row.email,
-          status: row.user_status, assignments: [],
-          volunteer: studentVolunteers.find((v) => v.user_id === row.user_id),
+          phone: row.mobile_number, status: row.user_status, assignments: [],
+          volunteer: source.volunteer_id ? { id: source.volunteer_id, user_id: row.user_id, full_name: row.full_name, email: row.email,
+            registration_number: source.registration_number ?? '', course: source.course ?? '', batch_code: source.batch_code ?? '', department_id: source.department_id, department_name: source.department_name } : undefined,
         };
         profile.assignments.push(row);
         grouped.set(row.user_id, profile);
@@ -98,7 +85,7 @@ export function ConvenorsPage() {
     }
   };
 
-  useEffect(() => { void loadDirectory(); }, [canRead, isSuperAdmin]);
+  useEffect(() => { void loadDirectory(); }, [canManage, isSuperAdmin]);
 
   const loadContacts = async () => {
     const generation = ++contactRequestGeneration.current;
@@ -120,8 +107,15 @@ export function ConvenorsPage() {
     contactEditorGeneration.current += 1;
     setEditingContact(contact ?? null);
     setContactForm(contact
-      ? { departmentId: contact.department_id, name: contact.name, designation: contact.designation, email: contact.email ?? '', phone: contact.phone ?? '', sortOrder: String(contact.sort_order) }
-      : { departmentId: departments[0]?.id ?? '', name: '', designation: '', email: '', phone: '', sortOrder: '0' });
+      ? { departmentId: contact.department_id, userId: contact.user_id ?? '', name: contact.name, designation: contact.designation, email: contact.email ?? '', phone: contact.phone ?? '', sortOrder: String(contact.sort_order) }
+      : { departmentId: departments[0]?.id ?? '', userId: '', name: '', designation: '', email: '', phone: '', sortOrder: '0' });
+    if (!contact) {
+      setAccountsLoading(true);
+      api.get<CoordinatorAccount[]>('/convenors/accounts')
+        .then(setCoordinatorAccounts)
+        .catch((err) => setError(err instanceof ApiError ? err.message : 'Unable to load coordinator accounts.'))
+        .finally(() => setAccountsLoading(false));
+    }
     setContactOpen(true);
   };
   const saveContact = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -217,12 +211,10 @@ export function ConvenorsPage() {
         </div>
       </GlassCard>
 
-      {!canRead && <div className="rounded-2xl border border-amber-400/20 bg-amber-400/[.06] p-4 text-sm text-amber-100"><ShieldAlert className="mr-2 inline h-4 w-4" />The current API permissions do not expose the leadership directory to volunteer accounts. A published directory endpoint and volunteer read permission would be needed to show these records here.</div>}
       {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><span>{error}</span><button type="button" onClick={() => { void loadDirectory(); void loadContacts(); }} className="underline underline-offset-2">Retry</button></div>}
 
-      {canRead && <>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />{isSuperAdmin ? 'University-wide department scope' : `${departments.length} assigned department${departments.length === 1 ? '' : 's'}`}</div>
+          <div className="flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />University-wide directory</div>
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search convenors, roles, departments" aria-label="Search convenors" className={`${inputCls} sm:max-w-sm`} />
         </div>
 
@@ -241,16 +233,16 @@ export function ConvenorsPage() {
                 <div className="mt-4 space-y-2 border-t border-white/[.08] pt-4">
                   {[...new Set(profile.assignments.map((a) => a.departmentName))].map((department) => <div key={department} className="flex items-center gap-2 text-xs text-zinc-300"><Building2 className="h-3.5 w-3.5 text-rose-300" />{department}</div>)}
                   <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`mailto:${profile.email}`}><Mail className="h-3.5 w-3.5" />{profile.email}</a>
+                  {profile.phone && <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`tel:${profile.phone}`}><Phone className="h-3.5 w-3.5" />{profile.phone}</a>}
                 </div>
                 <button type="button" onClick={() => setSelected(profile)} className={`${btnSecondaryCls} mt-5 w-full py-2 text-xs`}>View leadership profile</button>
               </div>
             </GlassCard>)}</div>}
-      </>}
 
       <Modal open={Boolean(selected)} onClose={() => setSelected(null)} title="Leadership profile">
         {selected && <div className="space-y-5">
           <div className="flex items-center gap-4"><div className="grid h-16 w-16 place-items-center rounded-2xl border border-white/10 bg-white/[.05] font-display text-xl font-bold text-white">{selected.name.split(/\s+/).slice(0,2).map((s) => s[0]).join('').toUpperCase()}</div><div><h3 className="font-display text-xl font-bold text-white">{selected.name}</h3><p className="mt-1 text-sm text-amber-200">{selected.assignments.map((a) => designation(a.role_code)).join(' · ')}</p></div></div>
-          <div className="grid gap-3 sm:grid-cols-2"><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Email</p><a href={`mailto:${selected.email}`} className="mt-1 block break-all text-sm text-zinc-200">{selected.email}</a></div><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Account status</p><div className="mt-1"><StatusBadge status={selected.status} /></div></div>
+          <div className="grid gap-3 sm:grid-cols-2"><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Email</p><a href={`mailto:${selected.email}`} className="mt-1 block break-all text-sm text-zinc-200">{selected.email}</a></div>{selected.phone && <div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Phone</p><a href={`tel:${selected.phone}`} className="mt-1 block text-sm text-zinc-200">{selected.phone}</a></div>}<div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Account status</p><div className="mt-1"><StatusBadge status={selected.status} /></div></div>
             {selected.volunteer && <><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Academic batch</p><p className="mt-1 text-sm text-zinc-200">{selected.volunteer.batch_code} · {selected.volunteer.course}</p></div><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Registration number</p><p className="mt-1 font-mono text-sm text-zinc-200">{selected.volunteer.registration_number}</p></div></>}</div>
           <div><p className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Responsibilities</p><div className="space-y-2">{selected.assignments.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.08] bg-white/[.025] p-3"><div><p className="text-sm font-medium text-white">{designation(item.role_code)}</p><p className="mt-1 text-xs text-zinc-400">{item.departmentName}</p></div>{canManage && <button type="button" onClick={() => void handleRevoke(item)} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/15 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-400/10"><Trash2 className="h-3.5 w-3.5" />Remove assignment</button>}</div>)}</div></div>
         </div>}
@@ -276,11 +268,12 @@ export function ConvenorsPage() {
 
       <Modal open={contactOpen} onClose={() => { contactEditorGeneration.current += 1; setContactOpen(false); }} title={editingContact ? 'Edit department contact' : 'Add department contact'}>
         <form onSubmit={saveContact} className="space-y-3">
-          {!editingContact && <label className="block text-xs text-zinc-400">Department<select required value={contactForm.departmentId} onChange={(e) => setContactForm({ ...contactForm, departmentId: e.target.value })} className={`${inputCls} mt-1`}>{departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>}
-          <input required minLength={2} maxLength={150} placeholder="Full name" value={contactForm.name} onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })} className={inputCls} />
+          {!editingContact && <label className="block text-xs text-zinc-400">Department<select required value={contactForm.departmentId} onChange={(e) => setContactForm({ ...contactForm, departmentId: e.target.value, userId: '' })} className={`${inputCls} mt-1`}>{departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>}
+          {!editingContact && <label className="block text-xs text-zinc-400">Coordinator account (optional)<select value={contactForm.userId} onChange={(e) => { const account = coordinatorAccounts.find((item) => item.id === e.target.value); setContactForm({ ...contactForm, userId: e.target.value, ...(account ? { name: account.full_name, designation: account.role_name, email: account.email, phone: account.mobile_number ?? '' } : { name: '', designation: '', email: '', phone: '' }) }); }} className={`${inputCls} mt-1`} disabled={accountsLoading}><option value="">Create a manual contact</option>{coordinatorAccounts.filter((a) => a.department_id === contactForm.departmentId && !contacts.some((c) => c.user_id === a.id && c.department_id === a.department_id)).map((a) => <option key={a.id} value={a.id}>{a.full_name} — {a.role_name} · {a.department_name}</option>)}</select>{accountsLoading && <span className="mt-1 block text-[11px] text-zinc-500">Loading coordinator accounts…</span>}{!accountsLoading && coordinatorAccounts.filter((a) => a.department_id === contactForm.departmentId && !contacts.some((c) => c.user_id === a.id && c.department_id === a.department_id)).length === 0 && <span className="mt-1 block text-[11px] text-zinc-500">No unlinked coordinator accounts are available for this department.</span>}</label>}
+          <input required minLength={2} maxLength={150} placeholder="Full name" value={contactForm.name} onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })} className={inputCls} readOnly={Boolean(contactForm.userId)} />
           <input required minLength={2} maxLength={120} placeholder="Designation / role" value={contactForm.designation} onChange={(e) => setContactForm({ ...contactForm, designation: e.target.value })} className={inputCls} />
-          <input type="email" placeholder="Email (optional)" value={contactForm.email} onChange={(e) => setContactForm({ ...contactForm, email: e.target.value })} className={inputCls} />
-          <input type="tel" maxLength={40} placeholder="Phone (optional)" value={contactForm.phone} onChange={(e) => setContactForm({ ...contactForm, phone: e.target.value })} className={inputCls} />
+          <input type="email" placeholder="Email (optional)" value={contactForm.email} onChange={(e) => setContactForm({ ...contactForm, email: e.target.value })} className={inputCls} readOnly={Boolean(contactForm.userId)} />
+          <input type="tel" maxLength={40} placeholder="Phone (optional)" value={contactForm.phone} onChange={(e) => setContactForm({ ...contactForm, phone: e.target.value })} className={inputCls} readOnly={Boolean(contactForm.userId)} />
           <label className="block text-xs text-zinc-400">Profile photo (PNG/JPEG, max 1 MB)<input name="contactPhoto" type="file" accept="image/png,image/jpeg" className={`${inputCls} mt-1`} /></label>
           <button type="submit" disabled={saving} className={`${btnPrimaryCls} w-full`}>{saving ? 'Saving…' : editingContact ? 'Save changes' : 'Add contact'}</button>
         </form>

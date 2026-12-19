@@ -6,6 +6,7 @@ import {
   assertDepartmentAccess,
   isSuperAdmin,
   requireAnyPermission,
+  requirePermission,
   requireAuth,
 } from '../middleware/auth.js';
 import { memoryUpload, verifyMagicBytes } from '../middleware/upload.js';
@@ -73,7 +74,7 @@ volunteersRouter.get(
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = await req.db.query(
       `SELECT v.id, v.user_id, v.full_name, v.registration_number, v.course,
-              v.email, v.mobile_number, v.gender, v.blood_group, v.blood_connect_contact_consent, v.qr_token, v.account_status, v.registered_at,
+      v.email, v.mobile_number, v.gender, v.blood_group, v.qr_token, v.account_status, v.registered_at,
               d.id AS department_id, d.code AS department_code, d.name AS department_name,
               ab.id AS batch_id, ab.batch_code, ab.name AS batch_name,
               s.id AS semester_id, s.semester_number, s.label AS semester_label,
@@ -95,22 +96,17 @@ volunteersRouter.get(
 );
 
 
- // Blood Connect exposes contact details only for students who explicitly opted in.
+ // Blood Connect contact access is restricted by a dedicated permission and role allowlist.
 volunteersRouter.get(
   '/blood-connect',
-  requireAnyPermission([PERMISSIONS.VOLUNTEERS_VIEW_ALL, PERMISSIONS.VOLUNTEERS_VIEW_DEPT]),
+  requirePermission(PERMISSIONS.BLOOD_CONNECT_VIEW),
   asyncHandler(async (req, res) => {
     const user = req.authUser!;
-    const params: unknown[] = [];
-    const where: string[] = [
-      "v.account_status = 'ACTIVE'",
-      'v.blood_connect_contact_consent = TRUE',
-    ];
-    if (!isSuperAdmin(user)) {
-      if (user.departmentIds.length === 0) return res.json({ success: true, data: [] });
-      params.push(user.departmentIds);
-      where.push(`v.department_id = ANY($${params.length}::uuid[])`);
+    if (![ROLES.SUPER_ADMIN, ROLES.DEPARTMENT_ADMIN, ROLES.DEPARTMENT_LEADER, ROLES.JOINT_SECRETARY].includes(user.role as typeof ROLES.SUPER_ADMIN)) {
+      throw new AppError(403, 'FORBIDDEN', 'Blood Connect is available to authorized YRC coordinators only.');
     }
+    const params: unknown[] = [];
+    const where: string[] = ["v.account_status = 'ACTIVE'"];
     const search = String(req.query.search ?? '').trim();
     if (search) {
       params.push(`%${search}%`);
@@ -125,11 +121,7 @@ volunteersRouter.get(
       }
     }
     const departmentId = String(req.query.departmentId ?? '').trim();
-    if (departmentId) {
-      if (!isSuperAdmin(user)) assertDepartmentAccess(user, departmentId);
-      params.push(departmentId);
-      where.push(`v.department_id = $${params.length}`);
-    }
+    if (departmentId) { params.push(departmentId); where.push(`v.department_id = $${params.length}`); }
     const batchId = String(req.query.batchId ?? '').trim();
     if (batchId) {
       params.push(batchId);
@@ -147,6 +139,7 @@ volunteersRouter.get(
        ORDER BY v.full_name ASC`,
       params,
     );
+    await recordAuditLog(req.db, { actorUserId: user.id, action: 'BLOOD_CONNECT_DIRECTORY_ACCESSED', entityType: 'blood_connect_directory', metadata: { resultCount: result.rows.length, bloodGroup: bloodGroup || 'ALL' }, req });
     res.json({ success: true, data: result.rows });
   }),
 );
