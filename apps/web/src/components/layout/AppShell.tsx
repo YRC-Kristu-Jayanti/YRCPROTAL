@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   UserCircle2,
   Users,
+  UsersRound,
   X,
 } from 'lucide-react';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
@@ -77,6 +78,10 @@ export function AppShell() {
 
   const isVolunteer = user.role === ROLES.VOLUNTEER;
   const isSuperAdmin = user.role === ROLES.SUPER_ADMIN;
+  const canViewConvenors = user.role === ROLES.SUPER_ADMIN
+    || user.role === ROLES.DEPARTMENT_ADMIN
+    || user.role === ROLES.DEPARTMENT_LEADER
+    || user.role === ROLES.JOINT_SECRETARY;
 
   const navItems: NavItem[] = [
     {
@@ -90,6 +95,12 @@ export function AppShell() {
       label: 'Departments',
       icon: <Building2 className="w-4 h-4" />,
       show: !isVolunteer,
+    },
+    {
+      to: '/convenors',
+      label: 'Convenors',
+      icon: <UsersRound className="w-4 h-4" />,
+      show: canViewConvenors,
     },
     {
       to: '/volunteers',
