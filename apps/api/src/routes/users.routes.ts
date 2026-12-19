@@ -302,6 +302,13 @@ usersRouter.delete(
       });
     } catch (err) {
       const databaseError = err as { code?: string };
+      if (databaseError.code === '42P01' || databaseError.code === '42703') {
+        throw new AppError(
+          503,
+          'DATABASE_MIGRATIONS_PENDING',
+          'Account deletion requires the current database schema. Apply all pending migrations, including 018_link_contacts_to_coordinator_accounts.sql, then retry.',
+        );
+      }
       if (databaseError.code === '23503') {
         throw new AppError(
           409,

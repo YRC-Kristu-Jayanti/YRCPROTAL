@@ -130,7 +130,18 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.status).toBe(200);
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
-    expect(res.body.data.databaseSchema).toBe('016_blood_connect_blood_groups.sql');
+    expect(res.body.data.databaseSchema).toBe('018_link_contacts_to_coordinator_accounts.sql');
+  });
+
+  it('1b. Health check blocks deployment while the coordinator contact migration is missing', async () => {
+    await db.query(`DELETE FROM schema_migrations WHERE filename = '018_link_contacts_to_coordinator_accounts.sql'`);
+    try {
+      const response = await client.get('/api/v1/health');
+      expect(response.status).toBe(503);
+      expect(response.body.error.code).toBe('DATABASE_MIGRATIONS_PENDING');
+    } finally {
+      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('018_link_contacts_to_coordinator_accounts.sql') ON CONFLICT DO NOTHING`);
+    }
   });
 
   it('1a. Same-origin cookie requests pass CSRF checks even when the origin is not configured explicitly', async () => {
