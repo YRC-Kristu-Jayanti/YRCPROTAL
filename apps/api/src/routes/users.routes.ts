@@ -268,25 +268,35 @@ usersRouter.delete(
           }
         }
 
+        // A role change does not erase the underlying volunteer profile. Lock it
+        // by account id regardless of the account's current role; RESTRICT foreign
+        // keys on historical records decide whether that profile can be removed.
+        const volunteer = await tx.query<{ id: string }>(
+          'SELECT id FROM volunteers WHERE user_id = $1 FOR UPDATE',
+          [target.id],
+        );
+
+        // Keep published contact cards and their stored details when the linked
+        // coordinator account is removed.
+        await tx.query(
+          'UPDATE department_convenors SET user_id = NULL WHERE user_id = $1',
+          [target.id],
+        );
+
+        if (volunteer.rows[0]) {
+          // Do not remove applications, attendance, certificates, eligibility,
+          // or any other history. A RESTRICT FK aborts and rolls back this tx.
+          await tx.query('DELETE FROM volunteers WHERE id = $1', [volunteer.rows[0].id]);
+        }
+
         await recordAuditLog(tx, {
           actorUserId: req.authUser!.id,
           action: 'USER_PERMANENTLY_DELETED',
           entityType: 'user',
           entityId: target.id,
-          metadata: { roleCode: target.role_code },
+          metadata: { roleCode: target.role_code, hadVolunteerProfile: Boolean(volunteer.rows[0]) },
           req,
         });
-
-        if (target.role_code === 'VOLUNTEER') {
-          const volunteer = await tx.query<{ id: string }>(
-            'SELECT id FROM volunteers WHERE user_id = $1 FOR UPDATE',
-            [target.id],
-          );
-          if (volunteer.rows[0]) {
-            // RESTRICT foreign keys keep any volunteer with recorded history from being deleted.
-            await tx.query('DELETE FROM volunteers WHERE id = $1', [volunteer.rows[0].id]);
-          }
-        }
 
         await tx.query('DELETE FROM users WHERE id = $1', [target.id]);
       });
@@ -296,7 +306,7 @@ usersRouter.delete(
         throw new AppError(
           409,
           'USER_HAS_RETAINED_RECORDS',
-          'This account is linked to institutional history that must be retained. Suspend the account instead.',
+          'This account is linked to a volunteer profile or institutional history that must be retained. No linked history was deleted. Suspend the account instead.',
         );
       }
       throw err;
