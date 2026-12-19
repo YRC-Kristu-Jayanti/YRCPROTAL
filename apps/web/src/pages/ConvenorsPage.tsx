@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Building2, Mail, Plus, Phone, Sparkles, Trash2, UserRound, UsersRound } from 'lucide-react';
+import { Building2, Mail, Plus, Phone, UserRound } from 'lucide-react';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, api, apiRequest } from '../lib/api';
@@ -54,10 +54,10 @@ export function ConvenorsPage() {
   const canRemoveAssignment = (item: Assignment) => canManage
     && (isSuperAdmin || Boolean(user?.departmentIds.includes(item.departmentId)));
 
-  const loadDirectory = async () => {
-    setLoading(true);
+  const loadDirectory = async (preserveCurrent = false) => {
+    setLoading(!preserveCurrent);
     setError(null);
-    setProfiles([]);
+    if (!preserveCurrent) setProfiles([]);
     try {
       const [leadership, allDepartments, studentVolunteers] = await Promise.all([
         api.get<Array<{ id: string; user_id: string; full_name: string; email: string; user_status: string; role_code: string; role_name: string; department_id: string; department_name: string; mobile_number: string | null; volunteer_id: string | null; registration_number: string | null; course: string | null; batch_code: string | null; batch_name: string | null }>>('/convenors/leadership'),
@@ -193,6 +193,7 @@ export function ConvenorsPage() {
         const assignments = current.assignments.filter((assignment) => assignment.id !== item.id);
         return assignments.length ? { ...current, assignments } : null;
       });
+      await loadDirectory(true);
       setSuccess(`${designation(item.role_code)} assignment for ${item.full_name} in ${item.departmentName} was removed. Their account was not deleted.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to remove this assignment.');
@@ -204,66 +205,49 @@ export function ConvenorsPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Student Convenors"
-        subtitle="Department contact cards and current student leadership assignments in your authorized scope."
+        title="YRC Convenors & Contact Directory"
+        subtitle="Department contacts and student leadership assignments in your authorized scope."
         actions={canManage && departments.length > 0 ? <button type="button" onClick={() => setAssignOpen(true)} className={btnPrimaryCls}><Plus className="w-4 h-4" /> Add a leader account</button> : undefined}
       />
 
       <GlassCard>
-        <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-display font-bold text-white">YRC Convenors &amp; Contact Directory</h2><p className="mt-1 text-xs text-zinc-400">Contact convenors across YRC departments.</p></div>{canManage && <button type="button" onClick={() => openContact()} className={btnPrimaryCls}><Plus className="h-4 w-4" /> Add contact</button>}</div>
-        {contacts.length === 0 ? <p className="mt-4 text-sm text-zinc-500">No active department contact cards yet.</p> : <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{contacts.map((contact) => <div key={contact.id} className={`rounded-2xl border p-4 ${contact.is_active ? 'border-white/10 bg-white/[.03]' : 'border-amber-400/15 bg-amber-400/[.03]'}`}><div className="flex items-start gap-3"><div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-xl border border-white/10 bg-white/[.05] text-sm font-semibold text-amber-200">{contact.photo_mime_type ? <img src={`/api/v1/convenors/${contact.id}/photo?v=${encodeURIComponent(contact.updated_at)}`} alt="" className="h-full w-full object-cover" /> : contact.name.split(/\s+/).slice(0,2).map((part) => part[0]).join('').toUpperCase()}</div><div className="min-w-0 flex-1"><p className="font-semibold text-white">{contact.name}</p><p className="text-xs text-amber-200">{contact.designation}</p><p className="mt-1 text-[11px] text-zinc-500">{contact.department_name}</p>{contact.email && <a className="mt-2 block break-all text-xs text-zinc-300 hover:text-white" href={`mailto:${contact.email}`}>{contact.email}</a>}{contact.phone && <div className="mt-2 flex flex-wrap gap-2 text-xs"><a className="rounded-lg border border-white/10 px-2.5 py-1.5 text-zinc-200 hover:text-white" href={`tel:${contact.phone}`}>Call {contact.phone}</a><a className="rounded-lg border border-emerald-400/20 px-2.5 py-1.5 text-emerald-200 hover:text-white" href={`https://wa.me/${contact.phone.replace(/\D/g, '')}`} target="_blank" rel="noreferrer">WhatsApp</a></div>}</div></div>{canManage && <div className="mt-3 flex gap-2 border-t border-white/[.06] pt-3"><button type="button" onClick={() => openContact(contact)} className={btnSecondaryCls}>Edit</button>{contact.is_active && <button type="button" onClick={() => void hideContact(contact)} className="rounded-xl border border-rose-400/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-400/10">Hide</button>}</div>}</div>)}</div>}
-      </GlassCard>
-
-      <GlassCard mirror className="relative overflow-hidden p-0">
-        <div className="absolute -right-14 -top-24 h-64 w-64 rounded-full bg-[#C8102E]/10 blur-3xl" aria-hidden="true" />
-        <div className="relative grid gap-5 p-5 sm:p-7 lg:grid-cols-[1fr_auto] lg:items-end">
-          <div>
-            <div className="inline-flex items-center gap-2 rounded-full border border-amber-300/20 bg-amber-300/[.07] px-3 py-1 text-[10px] font-semibold uppercase tracking-[.16em] text-amber-200"><Sparkles className="h-3.5 w-3.5" /> Student leadership directory</div>
-            <h2 className="mt-3 font-display text-xl font-bold text-white sm:text-2xl">Leadership, connected to department assignments</h2>
-            <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-400">Profiles below are loaded from current department assignments. Assignments can be attached to an existing volunteer account, keeping one student identity across the portal.</p>
+        <div className="mt-6 border-t border-white/[.08] pt-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div><h3 className="font-display font-bold text-white">Student Convenors</h3><p className="mt-1 text-xs text-zinc-400">Current student leadership assignments appear here with their authorized Remove action.</p></div>
+            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search convenors, roles, departments" aria-label="Search convenors" className={`${inputCls} sm:max-w-sm`} />
           </div>
-          <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-black/20 px-4 py-3">
-            <div className="rounded-xl border border-[#C8102E]/25 bg-[#C8102E]/10 p-2.5 text-rose-200"><UsersRound className="h-5 w-5" /></div>
-            <div><p className="text-2xl font-bold text-white">{loading ? '—' : profiles.length}</p><p className="text-[10px] uppercase tracking-widest text-zinc-500">Active convenors</p></div>
-          </div>
+          {error && <div role="alert" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><span>{error}</span><button type="button" onClick={() => { void loadDirectory(); void loadContacts(); }} className="underline underline-offset-2">Retry</button></div>}
+          {success && <div role="status" className="mt-4 rounded-xl border border-emerald-400/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{success}</div>}
+          <div className="mt-4 flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />University-wide directory</div>
+          {loading ? <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Loading convenors">{[0,1,2].map((i) => <div key={i} className="glass-panel h-52 animate-pulse rounded-2xl" />)}</div>
+            : filteredProfiles.length === 0 && !error ? <div className="mt-4 rounded-2xl border border-white/[.07] p-8 text-center"><div className="mx-auto mb-3 grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[.04] text-zinc-500"><UserRound className="h-5 w-5" /></div><h4 className="font-display text-lg font-semibold text-white">{search ? 'No matching convenors' : 'No student leadership assignments yet'}</h4><p className="mx-auto mt-2 max-w-lg text-sm text-zinc-400">{search ? 'Try a different name, designation or department.' : canManage ? 'Assign a volunteer to a Department Leader or Joint Secretary responsibility to publish their profile here.' : 'Current department assignments will appear here when they are made.'}</p>{canManage && !search && <Link to="/departments" className={`${btnSecondaryCls} mt-5`}>Open department governance</Link>}</div>
+            : filteredProfiles.length === 0 ? null
+            : <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">{filteredProfiles.map((profile) => <GlassCard key={profile.id} className="group overflow-hidden p-0">
+                <div className="h-1 bg-gradient-to-r from-[#C8102E] via-[#e84a5f] to-[#F59E0B]" />
+                <div className="p-5 sm:p-6">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl border border-white/10 bg-gradient-to-br from-white/[.12] to-white/[.03] font-display text-lg font-bold text-white shadow-inner" aria-label="No profile photograph provided">{profile.name.split(/\s+/).slice(0,2).map((s) => s[0]).join('').toUpperCase()}</div>
+                    <StatusBadge status={profile.status} />
+                  </div>
+                  <h4 className="mt-4 font-display text-lg font-bold text-white">{profile.name}</h4>
+                  <div className="mt-2 space-y-2">{profile.assignments.map((assignment) => <div key={assignment.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[.07] bg-white/[.025] px-2.5 py-2"><p className="text-xs leading-relaxed text-amber-200">{designation(assignment.role_code)} · {assignment.departmentName}</p>{canRemoveAssignment(assignment) && <button type="button" disabled={removingAssignmentId === assignment.id} onClick={() => void handleRevoke(assignment)} className="rounded-md border border-rose-400/30 bg-rose-400/[.08] px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-400/15 disabled:opacity-50" aria-label={`Remove ${designation(assignment.role_code)} assignment for ${assignment.full_name} in ${assignment.departmentName}`}>{removingAssignmentId === assignment.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div>
+                  <div className="mt-4 space-y-2 border-t border-white/[.08] pt-4">
+                    {[...new Set(profile.assignments.map((a) => a.departmentName))].map((department) => <div key={department} className="flex items-center gap-2 text-xs text-zinc-300"><Building2 className="h-3.5 w-3.5 text-rose-300" />{department}</div>)}
+                    <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`mailto:${profile.email}`}><Mail className="h-3.5 w-3.5" />{profile.email}</a>
+                    {profile.phone && <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`tel:${profile.phone}`}><Phone className="h-3.5 w-3.5" />{profile.phone}</a>}
+                  </div>
+                  <button type="button" onClick={() => setSelected(profile)} className={`${btnSecondaryCls} mt-5 w-full py-2 text-xs`}>View leadership profile</button>
+                </div>
+              </GlassCard>)}</div>}
         </div>
       </GlassCard>
-
-      {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><span>{error}</span><button type="button" onClick={() => { void loadDirectory(); void loadContacts(); }} className="underline underline-offset-2">Retry</button></div>}
-      {success && <div role="status" className="rounded-xl border border-emerald-400/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{success}</div>}
-
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2 text-xs text-zinc-400"><Building2 className="h-4 w-4 text-amber-300" />University-wide directory</div>
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search convenors, roles, departments" aria-label="Search convenors" className={`${inputCls} sm:max-w-sm`} />
-        </div>
-
-        {loading ? <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Loading convenors">{[0,1,2].map((i) => <div key={i} className="glass-panel h-52 animate-pulse rounded-2xl" />)}</div>
-          : filteredProfiles.length === 0 && !error ? <GlassCard className="py-14 text-center"><div className="mx-auto mb-3 grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[.04] text-zinc-500"><UserRound className="h-5 w-5" /></div><h3 className="font-display text-lg font-semibold text-white">{search ? 'No matching convenors' : 'No student leadership assignments yet'}</h3><p className="mx-auto mt-2 max-w-lg text-sm text-zinc-400">{search ? 'Try a different name, designation or department.' : canManage ? 'Assign a volunteer to a Department Leader or Joint Secretary responsibility to publish their profile here.' : 'Current department assignments will appear here when they are made.'}</p>{canManage && !search && <Link to="/departments" className={`${btnSecondaryCls} mt-5`}>Open department governance</Link>}</GlassCard>
-          : filteredProfiles.length === 0 ? null
-          : <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">{filteredProfiles.map((profile) => <GlassCard key={profile.id} className="group overflow-hidden p-0">
-              <div className="h-1 bg-gradient-to-r from-[#C8102E] via-[#e84a5f] to-[#F59E0B]" />
-              <div className="p-5 sm:p-6">
-                <div className="flex items-start justify-between gap-4">
-                  <div className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl border border-white/10 bg-gradient-to-br from-white/[.12] to-white/[.03] font-display text-lg font-bold text-white shadow-inner" aria-label="No profile photograph provided">{profile.name.split(/\s+/).slice(0,2).map((s) => s[0]).join('').toUpperCase()}</div>
-                  <StatusBadge status={profile.status} />
-                </div>
-                <h3 className="mt-4 font-display text-lg font-bold text-white">{profile.name}</h3>
-                <div className="mt-2 space-y-2">{profile.assignments.map((assignment) => <div key={assignment.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[.07] bg-white/[.025] px-2.5 py-2"><p className="text-xs leading-relaxed text-amber-200">{designation(assignment.role_code)} · {assignment.departmentName}</p>{canRemoveAssignment(assignment) && <button type="button" disabled={removingAssignmentId === assignment.id} onClick={() => void handleRevoke(assignment)} className="rounded-md border border-rose-400/20 px-2.5 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-400/10 disabled:opacity-50" aria-label={`Remove ${designation(assignment.role_code)} assignment for ${assignment.full_name} in ${assignment.departmentName}`}>{removingAssignmentId === assignment.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div>
-                <div className="mt-4 space-y-2 border-t border-white/[.08] pt-4">
-                  {[...new Set(profile.assignments.map((a) => a.departmentName))].map((department) => <div key={department} className="flex items-center gap-2 text-xs text-zinc-300"><Building2 className="h-3.5 w-3.5 text-rose-300" />{department}</div>)}
-                  <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`mailto:${profile.email}`}><Mail className="h-3.5 w-3.5" />{profile.email}</a>
-                  {profile.phone && <a className="flex items-center gap-2 text-xs text-zinc-400 hover:text-white" href={`tel:${profile.phone}`}><Phone className="h-3.5 w-3.5" />{profile.phone}</a>}
-                </div>
-                <button type="button" onClick={() => setSelected(profile)} className={`${btnSecondaryCls} mt-5 w-full py-2 text-xs`}>View leadership profile</button>
-              </div>
-            </GlassCard>)}</div>}
 
       <Modal open={Boolean(selected)} onClose={() => setSelected(null)} title="Leadership profile">
         {selected && <div className="space-y-5">
           <div className="flex items-center gap-4"><div className="grid h-16 w-16 place-items-center rounded-2xl border border-white/10 bg-white/[.05] font-display text-xl font-bold text-white">{selected.name.split(/\s+/).slice(0,2).map((s) => s[0]).join('').toUpperCase()}</div><div><h3 className="font-display text-xl font-bold text-white">{selected.name}</h3><p className="mt-1 text-sm text-amber-200">{selected.assignments.map((a) => designation(a.role_code)).join(' · ')}</p></div></div>
           <div className="grid gap-3 sm:grid-cols-2"><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Email</p><a href={`mailto:${selected.email}`} className="mt-1 block break-all text-sm text-zinc-200">{selected.email}</a></div>{selected.phone && <div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Phone</p><a href={`tel:${selected.phone}`} className="mt-1 block text-sm text-zinc-200">{selected.phone}</a></div>}<div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Account status</p><div className="mt-1"><StatusBadge status={selected.status} /></div></div>
             {selected.volunteer && <><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Academic batch</p><p className="mt-1 text-sm text-zinc-200">{selected.volunteer.batch_code} · {selected.volunteer.course}</p></div><div className="rounded-xl border border-white/[.08] bg-white/[.025] p-3"><p className="text-[10px] uppercase tracking-widest text-zinc-500">Registration number</p><p className="mt-1 font-mono text-sm text-zinc-200">{selected.volunteer.registration_number}</p></div></>}</div>
-          <div><p className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Responsibilities</p><div className="space-y-2">{selected.assignments.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.08] bg-white/[.025] p-3"><div><p className="text-sm font-medium text-white">{designation(item.role_code)}</p><p className="mt-1 text-xs text-zinc-400">{item.departmentName}</p></div>{canRemoveAssignment(item) && <button type="button" disabled={removingAssignmentId === item.id} onClick={() => void handleRevoke(item)} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/15 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-400/10 disabled:opacity-50"><Trash2 className="h-3.5 w-3.5" />{removingAssignmentId === item.id ? 'Removing…' : 'Remove'}</button>}</div>)}</div></div>
+          <div><p className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Responsibilities</p><div className="space-y-2">{selected.assignments.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.08] bg-white/[.025] p-3"><div><p className="text-sm font-medium text-white">{designation(item.role_code)}</p><p className="mt-1 text-xs text-zinc-400">{item.departmentName}</p></div></div>)}</div></div>
         </div>}
       </Modal>
 
