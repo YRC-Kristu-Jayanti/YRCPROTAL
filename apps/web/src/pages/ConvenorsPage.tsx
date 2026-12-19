@@ -138,10 +138,18 @@ export function ConvenorsPage() {
     } catch (err) { setError(err instanceof ApiError ? err.message : 'Unable to save department contact.'); }
     finally { setSaving(false); }
   };
-  const hideContact = async (contact: DepartmentContact) => {
-    if (!window.confirm(`Hide ${contact.name} from the ${contact.department_name} contact directory?`)) return;
-    try { await api.delete(`/convenors/${contact.id}`); await loadContacts(); }
-    catch (err) { setError(err instanceof ApiError ? err.message : 'Unable to hide this contact.'); }
+  const removeContact = async (contact: DepartmentContact) => {
+    if (!window.confirm(`Remove ${contact.name} from the ${contact.department_name} contact directory? This removes only the contact card; the coordinator account and department will remain.`)) return;
+    setError(null);
+    setSuccess(null);
+    try {
+      await api.delete(`/convenors/${contact.id}`);
+      setContacts((current) => current.filter((item) => item.id !== contact.id));
+      await loadContacts();
+      setSuccess(`${contact.name} was removed from the ${contact.department_name} contact directory. Their account and department were not deleted.`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to remove this contact.');
+    }
   };
 
   const filteredProfiles = useMemo(() => {
@@ -257,7 +265,7 @@ export function ConvenorsPage() {
               </div>
               {canManage && <div className="mt-3 flex gap-2 border-t border-white/[.06] pt-3">
                 <button type="button" onClick={() => openContact(contact)} className={btnSecondaryCls}>Edit</button>
-                {contact.is_active && <button type="button" onClick={() => void hideContact(contact)} className="rounded-xl border border-rose-400/20 px-3 py-2 text-xs text-rose-200 hover:bg-rose-400/10">Hide</button>}
+                <button type="button" onClick={() => void removeContact(contact)} className="rounded-xl border border-rose-400/25 bg-rose-400/[.06] px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-400/15">Remove</button>
               </div>}
             </div>)}
           </div>}

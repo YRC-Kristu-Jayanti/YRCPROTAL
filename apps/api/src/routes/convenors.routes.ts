@@ -165,6 +165,10 @@ convenorsRouter.delete('/:id', requireAnyPermission([PERMISSIONS.DEPARTMENTS_CRE
   const existing = await req.db.query<{ department_id: string }>('SELECT department_id FROM department_convenors WHERE id=$1', [id]);
   if (!existing.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Convenor contact not found.');
   assertDepartmentAccess(req.authUser!, existing.rows[0].department_id);
-  const result = await req.db.query<{ department_id: string }>('UPDATE department_convenors SET is_active=FALSE, updated_at=NOW() WHERE id=$1 RETURNING department_id', [id]);
-  res.json({ success: true, data: { id, active: false } });
+  const result = await req.db.query<{ id: string }>(
+    'DELETE FROM department_convenors WHERE id=$1 AND department_id=$2 RETURNING id',
+    [id, existing.rows[0].department_id],
+  );
+  if (!result.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Convenor contact not found.');
+  res.json({ success: true, data: { id: result.rows[0].id, removed: true } });
 }));
