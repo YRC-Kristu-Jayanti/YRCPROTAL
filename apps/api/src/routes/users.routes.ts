@@ -8,6 +8,26 @@ import { AppError, asyncHandler } from '../utils/errors.js';
 
 export const usersRouter = Router();
 
+const retainedRecordForeignKeyConstraints = new Set([
+  'academic_enrollments_volunteer_id_fkey',
+  'event_participants_volunteer_id_fkey',
+  'attendance_records_volunteer_id_fkey',
+  'attendance_records_marked_by_fkey',
+  'attendance_audit_logs_volunteer_id_fkey',
+  'attendance_audit_logs_performed_by_fkey',
+  'certificates_volunteer_id_fkey',
+  'volunteer_activities_volunteer_id_fkey',
+  'eligibility_records_volunteer_id_fkey',
+]);
+
+export function isRetainedRecordForeignKeyViolation(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const databaseError = error as { code?: string; constraint?: string };
+  return (databaseError.code === '23503' || databaseError.code === '23001')
+    && typeof databaseError.constraint === 'string'
+    && retainedRecordForeignKeyConstraints.has(databaseError.constraint);
+}
+
 usersRouter.use(requireAuth, requirePermission(PERMISSIONS.USERS_MANAGE));
 
 usersRouter.get(
@@ -268,6 +288,18 @@ usersRouter.delete(
           }
         }
 
+        // A volunteer profile can outlive a role change. Lock and inspect it
+        // independently of the user's current role before attempting deletion.
+        const volunteer = await tx.query<{ id: string }>(
+          'SELECT id FROM volunteers WHERE user_id = $1 FOR UPDATE',
+          [target.id],
+        );
+        const volunteerId = volunteer.rows[0]?.id;
+
+        // These rows are contact cards, not account-owned history. Preserve
+        // every field except the optional user link so coordinators can be removed.
+        await tx.query('UPDATE department_convenors SET user_id = NULL WHERE user_id = $1', [target.id]);
+
         await recordAuditLog(tx, {
           actorUserId: req.authUser!.id,
           action: 'USER_PERMANENTLY_DELETED',
@@ -277,26 +309,57 @@ usersRouter.delete(
           req,
         });
 
-        if (target.role_code === 'VOLUNTEER') {
-          const volunteer = await tx.query<{ id: string }>(
-            'SELECT id FROM volunteers WHERE user_id = $1 FOR UPDATE',
-            [target.id],
-          );
-          if (volunteer.rows[0]) {
-            // RESTRICT foreign keys keep any volunteer with recorded history from being deleted.
-            await tx.query('DELETE FROM volunteers WHERE id = $1', [volunteer.rows[0].id]);
-          }
+        if (volunteerId) {
+          await tx.query('DELETE FROM volunteers WHERE id = $1', [volunteerId]);
         }
 
         await tx.query('DELETE FROM users WHERE id = $1', [target.id]);
       });
     } catch (err) {
-      const databaseError = err as { code?: string };
-      if (databaseError.code === '23503') {
+      const databaseError = err as { code?: string; constraint?: string };
+      if (isRetainedRecordForeignKeyViolation(databaseError)) {
+        // The delete transaction has rolled back in full. Keep the volunteer
+        // and all institutional records, but block account access and invalidate
+        // existing sessions in a separate atomic transaction. The path ID is
+        // only used here after a PostgreSQL retained-record constraint failed.
+        await req.db.withTransaction(async (tx) => {
+          const target = await tx.query<{ id: string }>(
+            'SELECT id FROM users WHERE id = $1 FOR UPDATE',
+            [userId],
+          );
+          if (!target.rows[0]) throw new AppError(404, 'USER_NOT_FOUND', 'User account not found.');
+
+          const volunteer = await tx.query<{ id: string }>(
+            'SELECT id FROM volunteers WHERE user_id = $1 FOR UPDATE',
+            [target.rows[0].id],
+          );
+          const volunteerId = volunteer.rows[0]?.id ?? null;
+
+          await tx.query(
+            `UPDATE users SET status = 'SUSPENDED', token_version = token_version + 1, updated_at = NOW()
+             WHERE id = $1`,
+            [target.rows[0].id],
+          );
+          if (volunteerId) {
+            await tx.query(
+              `UPDATE volunteers SET account_status = 'SUSPENDED', deactivated_at = COALESCE(deactivated_at, NOW()), updated_at = NOW()
+               WHERE id = $1`,
+              [volunteerId],
+            );
+          }
+          await recordAuditLog(tx, {
+            actorUserId: req.authUser!.id,
+            action: 'USER_SUSPENDED_FOR_RETAINED_RECORDS',
+            entityType: 'user',
+            entityId: target.rows[0].id,
+            metadata: { volunteerId, constraint: databaseError.constraint },
+            req,
+          });
+        });
         throw new AppError(
           409,
           'USER_HAS_RETAINED_RECORDS',
-          'This account is linked to institutional history that must be retained. Suspend the account instead.',
+          'This account is linked to retained institutional records. No historical records were deleted and the account was suspended.',
         );
       }
       throw err;

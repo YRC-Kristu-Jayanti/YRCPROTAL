@@ -6,6 +6,7 @@ import { createApp } from '../app.js';
 import type { DbPool } from '../db/client.js';
 import { getMigrationsDir, runMigrations } from '../db/migrate.js';
 import { seedInstitution } from '../db/seed.js';
+import { signRefreshToken } from '../utils/crypto.js';
 import { createTestPglitePool } from './pglite-adapter.js';
 
 interface TestResponse {
@@ -21,7 +22,7 @@ function createInProcessClient(app: ReturnType<typeof createApp>) {
   async function send(
     method: string,
     urlPath: string,
-    options: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
+    options: { token?: string; body?: unknown; headers?: Record<string, string>; remoteAddress?: string } = {},
   ): Promise<TestResponse> {
     const [rawPath, queryString] = urlPath.split('?');
     const queryStringParameters: Record<string, string> = {};
@@ -52,6 +53,7 @@ function createInProcessClient(app: ReturnType<typeof createApp>) {
         headers,
         body: bodyStr,
         isBase64Encoded: false,
+        requestContext: { identity: { sourceIp: options.remoteAddress ?? '192.0.2.10' } },
       },
       {},
     )) as { statusCode: number; headers?: Record<string, unknown>; body?: string };
@@ -150,6 +152,45 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     });
     expect(untrustedOrigin.status).toBe(403);
     expect(untrustedOrigin.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+  });
+
+  it('1b. Netlify client IP header keeps authentication rate limiting enabled and keyed per client', async () => {
+    const limitedClient = createInProcessClient(createApp(db));
+    let last: TestResponse | undefined;
+    for (let attempt = 0; attempt < 41; attempt += 1) {
+      last = await limitedClient.post('/api/v1/auth/login', {}, undefined, {
+        'x-nf-client-connection-ip': '203.0.113.41',
+        'x-forwarded-for': `198.51.100.${attempt + 1}`,
+      });
+    }
+    expect(last?.status).toBe(429);
+    expect(last?.body.error.code).toBe('RATE_LIMITED');
+    const separateClient = await limitedClient.post('/api/v1/auth/login', {}, undefined, {
+      'x-nf-client-connection-ip': '203.0.113.42',
+      'x-forwarded-for': '198.51.100.200',
+    });
+    expect(separateClient.status).toBe(400);
+
+    const noNetlifyHeaderClient = createInProcessClient(createApp(db));
+    let noHeaderLast: TestResponse | undefined;
+    for (let attempt = 0; attempt < 41; attempt += 1) {
+      noHeaderLast = await noNetlifyHeaderClient.post('/api/v1/auth/login', {}, undefined, {
+        'x-forwarded-for': `198.51.100.${attempt + 1}`,
+      });
+    }
+    expect(noHeaderLast?.status).toBe(429);
+    expect(noHeaderLast?.body.error.code).toBe('RATE_LIMITED');
+
+    const invalidNetlifyHeaderClient = createInProcessClient(createApp(db));
+    let invalidHeaderLast: TestResponse | undefined;
+    for (let attempt = 0; attempt < 41; attempt += 1) {
+      invalidHeaderLast = await invalidNetlifyHeaderClient.post('/api/v1/auth/login', {}, undefined, {
+        'x-nf-client-connection-ip': 'malformed-ip',
+        'x-forwarded-for': `203.0.113.${attempt + 1}`,
+      });
+    }
+    expect(invalidHeaderLast?.status).toBe(429);
+    expect(invalidHeaderLast?.body.error.code).toBe('RATE_LIMITED');
   });
 
   it('2. Super Admin login & permanent institutional lock verification', async () => {
@@ -1255,9 +1296,27 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       'SELECT user_id FROM volunteers WHERE id = $1',
       [vol2026Id],
     );
+    const retainedHistory = await db.query<{ academic_enrollments: string; attendance_records: string }>(
+      `SELECT (SELECT COUNT(*) FROM academic_enrollments WHERE volunteer_id = $1)::text AS academic_enrollments,
+              (SELECT COUNT(*) FROM attendance_records WHERE volunteer_id = $1)::text AS attendance_records`,
+      [vol2026Id],
+    );
+    expect(Number(retainedHistory.rows[0].academic_enrollments)).toBeGreaterThan(0);
+    expect(Number(retainedHistory.rows[0].attendance_records)).toBeGreaterThan(0);
+    const volunteerVersion = await db.query<{ token_version: number }>(
+      'SELECT token_version FROM users WHERE id = $1',
+      [retainedVolunteer.rows[0].user_id],
+    );
+    const volunteerRefreshCookie = `yrc_refresh_token=${signRefreshToken(retainedVolunteer.rows[0].user_id, volunteerVersion.rows[0].token_version)}`;
+    const linkedRetainedCard = await db.query<{ id: string }>(
+      `INSERT INTO department_convenors (department_id, user_id, name, designation, created_by)
+       VALUES ($1, $2, 'Retained Volunteer Contact', 'Volunteer Leader', $3) RETURNING id`,
+      [csDeptId, retainedVolunteer.rows[0].user_id, (await db.query<{ id: string }>(`SELECT id FROM users WHERE email = 'admin.test@example.invalid'`)).rows[0].id],
+    );
     const blockedDelete = await client.delete(`/api/v1/users/${retainedVolunteer.rows[0].user_id}`, superAdminToken);
     expect(blockedDelete.status).toBe(409);
     expect(blockedDelete.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
+    expect(blockedDelete.body.error.message).toContain('account was suspended');
     const blockedRoleChange = await client.patch(
       `/api/v1/users/${retainedVolunteer.rows[0].user_id}`,
       { roleCode: 'DEPARTMENT_LEADER' },
@@ -1269,6 +1328,94 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       [vol2026Id],
     );
     expect(retainedProfile.rows).toHaveLength(1);
+    const suspendedVolunteer = await db.query<{ status: string; account_status: string; token_version: number }>(
+      `SELECT u.status, v.account_status, u.token_version
+       FROM users u JOIN volunteers v ON v.user_id = u.id WHERE u.id = $1`,
+      [retainedVolunteer.rows[0].user_id],
+    );
+    expect(suspendedVolunteer.rows[0]).toEqual({
+      status: 'SUSPENDED', account_status: 'SUSPENDED', token_version: volunteerVersion.rows[0].token_version + 1,
+    });
+    const retainedDeletionAudit = await db.query<{ action: string; count: string }>(
+      `SELECT action, COUNT(*)::text AS count FROM audit_logs
+       WHERE entity_id = $1 AND action IN ('USER_PERMANENTLY_DELETED', 'USER_SUSPENDED_FOR_RETAINED_RECORDS')
+       GROUP BY action`,
+      [retainedVolunteer.rows[0].user_id],
+    );
+    expect(retainedDeletionAudit.rows).toContainEqual({ action: 'USER_SUSPENDED_FOR_RETAINED_RECORDS', count: '1' });
+    expect(retainedDeletionAudit.rows).not.toContainEqual({ action: 'USER_PERMANENTLY_DELETED', count: '1' });
+    const revokedAccess = await client.get('/api/v1/auth/me', vol2026Token);
+    expect(revokedAccess.status).toBe(403);
+    expect(revokedAccess.body.error.code).toBe('ACCOUNT_INACTIVE');
+    const revokedRefresh = await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: volunteerRefreshCookie });
+    expect(revokedRefresh.status).toBe(401);
+    expect(revokedRefresh.body.error.code).toBe('SESSION_REVOKED');
+    const rolledBackContactLink = await db.query<{ user_id: string | null }>(
+      'SELECT user_id FROM department_convenors WHERE id = $1',
+      [linkedRetainedCard.rows[0].id],
+    );
+    expect(rolledBackContactLink.rows[0].user_id).toBe(retainedVolunteer.rows[0].user_id);
+    await db.query('DELETE FROM department_convenors WHERE id = $1', [linkedRetainedCard.rows[0].id]);
+
+    const staffEmail = `retained-marker.${Date.now()}@example.test`;
+    const staffAccount = await client.post('/api/v1/users', {
+      email: staffEmail,
+      fullName: 'Staff With Retained Attendance Reference',
+      password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER',
+      departmentId: csDeptId,
+    }, superAdminToken);
+    expect(staffAccount.status).toBe(201);
+    const staffLogin = await client.post('/api/v1/auth/login', {
+      email: staffEmail,
+      password: 'Password@123',
+    });
+    expect(staffLogin.status).toBe(200);
+    const unauthorizedStaffDelete = await client.delete(`/api/v1/users/${staffAccount.body.data.id}`, vol2027Token);
+    expect(unauthorizedStaffDelete.status).toBe(403);
+    expect(unauthorizedStaffDelete.body.error.code).toBe('FORBIDDEN');
+    const staffVersion = await db.query<{ token_version: number }>(
+      'SELECT token_version FROM users WHERE id = $1',
+      [staffAccount.body.data.id],
+    );
+    const staffRefreshCookie = `yrc_refresh_token=${signRefreshToken(staffAccount.body.data.id, staffVersion.rows[0].token_version)}`;
+    const markerAttendanceSlot = await db.query<{ event_id: string; batch_semester_id: string }>(
+      `SELECT attendance.event_id, attendance.batch_semester_id
+       FROM attendance_records attendance
+       WHERE attendance.volunteer_id = $1
+         AND NOT EXISTS (
+           SELECT 1 FROM attendance_records existing
+           WHERE existing.event_id = attendance.event_id AND existing.volunteer_id = $2
+         )
+       LIMIT 1`,
+      [vol2026Id, vol2027Id],
+    );
+    expect(markerAttendanceSlot.rows[0]).toBeDefined();
+    await db.query(
+      `INSERT INTO attendance_records (event_id, volunteer_id, batch_semester_id, method, status, marked_by)
+       VALUES ($1, $2, $3, 'MANUAL', 'PRESENT', $4)`,
+      [markerAttendanceSlot.rows[0].event_id, vol2027Id, markerAttendanceSlot.rows[0].batch_semester_id, staffAccount.body.data.id],
+    );
+    const staffProfileCount = await db.query<{ count: string }>(
+      'SELECT COUNT(*)::text AS count FROM volunteers WHERE user_id = $1',
+      [staffAccount.body.data.id],
+    );
+    expect(staffProfileCount.rows[0].count).toBe('0');
+    const restrictedStaffDelete = await client.delete(`/api/v1/users/${staffAccount.body.data.id}`, superAdminToken);
+    expect(restrictedStaffDelete.status).toBe(409);
+    expect(restrictedStaffDelete.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
+    const suspendedStaff = await db.query<{ status: string; token_version: number }>(
+      'SELECT status, token_version FROM users WHERE id = $1',
+      [staffAccount.body.data.id],
+    );
+    expect(suspendedStaff.rows[0].status).toBe('SUSPENDED');
+    expect(suspendedStaff.rows[0].token_version).toBeGreaterThan(0);
+    const suspendedStaffAccess = await client.get('/api/v1/auth/me', staffLogin.body.data.accessToken);
+    expect(suspendedStaffAccess.status).toBe(403);
+    expect(suspendedStaffAccess.body.error.code).toBe('ACCOUNT_INACTIVE');
+    const staffRefresh = await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: staffRefreshCookie });
+    expect(staffRefresh.status).toBe(401);
+    expect(staffRefresh.body.error.code).toBe('SESSION_REVOKED');
 
     const volunteerRole = await db.query<{ id: string }>(
       `SELECT id FROM roles WHERE code = 'VOLUNTEER'`,
@@ -1304,7 +1451,9 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       [testUser.rows[0].id],
     );
     expect(remainingProfile.rows).toHaveLength(0);
-    expect((await client.delete(`/api/v1/users/${testUser.rows[0].id}`, superAdminToken)).status).toBe(200);
+    const deletedVolunteerAccount = await client.delete(`/api/v1/users/${testUser.rows[0].id}`, superAdminToken);
+    expect(deletedVolunteerAccount.status).toBe(200);
+    expect(deletedVolunteerAccount.body.message).toContain('permanently deleted');
   });
 
   it('8c. Assigned department managers maintain contact cards visible to their volunteers', async () => {
@@ -1348,6 +1497,64 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     );
     const publicContact = volunteerContacts.body.data.find((contact: { id: string }) => contact.id === linked.body.data.id);
     expect(publicContact).toMatchObject({ name: coordinator.full_name, designation: coordinator.role_name, email: coordinator.email, phone: coordinator.mobile_number });
+
+    const temporaryAccount = await client.post('/api/v1/users', {
+      email: `delete.coordinator.${Date.now()}@example.test`,
+      fullName: 'Temporary Linked Coordinator',
+      password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER',
+      departmentId: commDeptId,
+    }, superAdminToken);
+    expect(temporaryAccount.status).toBe(201);
+    const temporaryContact = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId,
+      name: 'Preserved Contact Card',
+      designation: 'Department Leader',
+      phone: '9876500011',
+      sortOrder: 9,
+    }, commAdminToken);
+    expect(temporaryContact.status).toBe(201);
+    await db.query('UPDATE department_convenors SET user_id = $1 WHERE id = $2', [temporaryAccount.body.data.id, temporaryContact.body.data.id]);
+    const deletedCoordinatorAccount = await client.delete(`/api/v1/users/${temporaryAccount.body.data.id}`, superAdminToken);
+    expect(deletedCoordinatorAccount.status).toBe(200);
+    expect(deletedCoordinatorAccount.body.message).toContain('permanently deleted');
+    const preservedContact = await db.query<{ user_id: string | null; name: string; phone: string }>(
+      'SELECT user_id, name, phone FROM department_convenors WHERE id = $1',
+      [temporaryContact.body.data.id],
+    );
+    expect(preservedContact.rows[0]).toEqual({ user_id: null, name: 'Preserved Contact Card', phone: '9876500011' });
+    const superAdminId = (await db.query<{ id: string }>(`SELECT id FROM users WHERE email = 'admin.test@example.invalid'`)).rows[0].id;
+    const selfDelete = await client.delete(`/api/v1/users/${superAdminId}`, superAdminToken);
+    expect(selfDelete.status).toBe(400);
+    expect(selfDelete.body.error.code).toBe('SELF_DELETE_BLOCKED');
+
+    // Temporarily grant the test actor the existing permission to exercise the
+    // last-active-Super-Admin guard through the same API route.
+    const tempRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
+    const manageUsersPermission = await db.query<{ id: string }>(`SELECT id FROM permissions WHERE code = 'users:manage'`);
+    await db.query(
+      `INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      [tempRole.rows[0].id, manageUsersPermission.rows[0].id],
+    );
+    const guardEmail = `delete.guard.${Date.now()}@example.test`;
+    const guardActor = await client.post('/api/v1/users', {
+      email: guardEmail,
+      fullName: 'Deletion Guard Test Actor',
+      password: 'Password@123',
+      roleCode: 'DEPARTMENT_ADMIN',
+      departmentId: commDeptId,
+    }, superAdminToken);
+    expect(guardActor.status).toBe(201);
+    const guardLogin = await client.post('/api/v1/auth/login', {
+      email: guardEmail,
+      password: 'Password@123',
+    });
+    expect(guardLogin.status).toBe(200);
+    const lastAdminDelete = await client.delete(`/api/v1/users/${superAdminId}`, guardLogin.body.data.accessToken);
+    expect(lastAdminDelete.status).toBe(409);
+    expect(lastAdminDelete.body.error.code).toBe('LAST_ACTIVE_SUPER_ADMIN');
+    await db.query(`DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2`, [tempRole.rows[0].id, manageUsersPermission.rows[0].id]);
+    expect((await client.delete(`/api/v1/users/${guardActor.body.data.id}`, superAdminToken)).status).toBe(200);
 
     const directoryRoles = [
       ['SUPER_ADMIN', superAdminToken],

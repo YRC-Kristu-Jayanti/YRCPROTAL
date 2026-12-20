@@ -1,7 +1,8 @@
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
+import { isIP } from 'node:net';
 import helmet from 'helmet';
 import { INSTITUTION_NAME, SYSTEM_NAME } from '@yrc/shared';
 import { env } from './config/env.js';
@@ -22,6 +23,21 @@ import { settingsRouter } from './routes/settings.routes.js';
 import { usersRouter } from './routes/users.routes.js';
 import { volunteersRouter } from './routes/volunteers.routes.js';
 import { AppError, errorMiddleware } from './utils/errors.js';
+
+export function resolveClientIp(req: express.Request): string {
+  const valid = (value: string | undefined) => {
+    const candidate = value?.trim();
+    return candidate && isIP(candidate) ? candidate : undefined;
+  };
+  // Netlify supplies a single edge-validated client address. serverless-http
+  // maps API Gateway requestContext.identity.sourceIp to socket.remoteAddress;
+  // this fallback does not read the client-controlled X-Forwarded-For header.
+  return valid(req.get('x-nf-client-connection-ip'))
+    ?? valid(req.socket.remoteAddress)
+    ?? 'unknown';
+}
+
+const clientIpKey = (req: express.Request) => ipKeyGenerator(resolveClientIp(req));
 
 export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) {
   const app = express();
@@ -89,6 +105,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
       max: 40,
       standardHeaders: true,
       legacyHeaders: false,
+      keyGenerator: clientIpKey,
       message: {
         success: false,
         error: { code: 'RATE_LIMITED', message: 'Too many authentication attempts. Please try again later.' },
@@ -99,6 +116,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
       max: 100,
       standardHeaders: true,
       legacyHeaders: false,
+      keyGenerator: clientIpKey,
       message: {
         success: false,
         error: { code: 'REGISTRATION_RATE_LIMITED', message: 'Too many registration attempts. Please try again in an hour.' },
@@ -125,6 +143,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
       max: 300,
       standardHeaders: true,
       legacyHeaders: false,
+      keyGenerator: clientIpKey,
     });
     app.use('/api/v1', apiLimiter);
   }

@@ -532,8 +532,25 @@ volunteersRouter.post(
       throw new AppError(400, 'INVALID_FILE', 'File signature validation failed.');
     }
 
-    const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+    let workbook: XLSX.WorkBook;
+    try {
+      workbook = XLSX.read(req.file.buffer, {
+        type: 'buffer',
+        cellFormula: false,
+        cellHTML: false,
+        bookVBA: false,
+        sheetRows: 1001,
+      });
+    } catch {
+      throw new AppError(400, 'INVALID_WORKBOOK', 'The uploaded workbook is malformed or could not be safely parsed.');
+    }
+    const firstSheetName = workbook.SheetNames[0];
+    const firstSheet = firstSheetName ? workbook.Sheets[firstSheetName] : undefined;
+    if (!firstSheet) throw new AppError(400, 'INVALID_WORKBOOK', 'The uploaded workbook does not contain a readable worksheet.');
+    const fullRange = (firstSheet as XLSX.WorkSheet & { '!fullref'?: string })['!fullref'];
+    if (fullRange && XLSX.utils.decode_range(fullRange).e.r > 1000) {
+      throw new AppError(400, 'TOO_MANY_ROWS', 'Maximum 1000 rows per bulk import.');
+    }
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet, { defval: '' });
 
     if (rows.length === 0) throw new AppError(400, 'EMPTY_FILE', 'Uploaded spreadsheet has no rows.');

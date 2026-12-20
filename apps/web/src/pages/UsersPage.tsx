@@ -21,6 +21,12 @@ export function UsersPage() {
   const [deleteTarget, setDeleteTarget] = useState<any | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
   const [deleting, setDeleting] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [actionUserId, setActionUserId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState({
     email: '',
@@ -30,8 +36,17 @@ export function UsersPage() {
     departmentId: '',
   });
 
-  const load = () => {
-    api.get<{ users: any[] }>('/users').then((d) => setUsers(d.users));
+  const load = async () => {
+    setLoading(true);
+    setListError(null);
+    try {
+      const d = await api.get<{ users: any[] }>('/users');
+      setUsers(d.users);
+    } catch (err) {
+      setListError(err instanceof ApiError ? err.message : 'Could not load user accounts. Please try again.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -39,12 +54,13 @@ export function UsersPage() {
     api.get<any[]>('/departments').then((depts) => {
       setDepartments(depts);
       setForm((f) => ({ ...f, departmentId: depts[0]?.id ?? '' }));
-    });
+    }).catch((err) => setError(err instanceof ApiError ? err.message : 'Could not load departments.'));
   }, []);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setCreating(true);
     try {
       await api.post('/users', {
         ...form,
@@ -52,34 +68,57 @@ export function UsersPage() {
       });
       setCreateOpen(false);
       setForm({ ...form, email: '', fullName: '', password: '' });
-      load();
+      await load();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to create account.');
+    } finally {
+      setCreating(false);
     }
   };
 
   const toggleStatus = async (u: any) => {
     const next = u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-    await api.patch(`/users/${u.id}`, { status: next });
-    load();
+    setActionUserId(u.id);
+    setError(null);
+    try {
+      await api.patch(`/users/${u.id}`, { status: next });
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : `Failed to ${next === 'ACTIVE' ? 'activate' : 'suspend'} this account.`);
+    } finally {
+      setActionUserId(null);
+    }
   };
 
   const revokeSessions = async (u: any) => {
-    await api.patch(`/users/${u.id}`, { invalidateSessions: true });
-    load();
+    setActionUserId(u.id);
+    setError(null);
+    try {
+      await api.patch(`/users/${u.id}`, { invalidateSessions: true });
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to revoke this account’s sessions.');
+    } finally {
+      setActionUserId(null);
+    }
   };
 
   const permanentlyDeleteUser = async () => {
     if (!deleteTarget || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
     setError(null);
+    setDeleteError(null);
+    setDeleteSuccess(null);
     setDeleting(true);
     try {
       await api.delete(`/users/${deleteTarget.id}`);
+      setDeleteSuccess('Account permanently deleted.');
       setDeleteTarget(null);
       setDeleteConfirmation('');
-      load();
+      await load();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to permanently delete this account.');
+      const message = err instanceof ApiError ? err.message : 'Failed to permanently delete this account.';
+      setDeleteError(message);
+      if (err instanceof ApiError && err.code === 'USER_HAS_RETAINED_RECORDS') await load();
     } finally {
       setDeleting(false);
     }
@@ -98,6 +137,8 @@ export function UsersPage() {
       />
 
       {error && <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200">{error}</div>}
+      {deleteSuccess && <div role="status" className="rounded-xl bg-emerald-500/15 border border-emerald-500/30 p-3 text-xs text-emerald-200">{deleteSuccess}</div>}
+      {listError && <div role="alert" className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200">{listError}</div>}
 
       <GlassCard className="overflow-hidden p-0">
         <div className="overflow-x-auto">
@@ -113,7 +154,9 @@ export function UsersPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.06]">
-              {users.map((u) => (
+              {loading && <tr><td colSpan={6} className="px-4 py-8 text-center text-zinc-400">Loading accounts…</td></tr>}
+              {!loading && !listError && users.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-zinc-400">No accounts found.</td></tr>}
+              {!loading && !listError && users.map((u) => (
                 <tr key={u.id} className="hover:bg-white/[0.03]">
                   <td className="px-4 py-3">
                     <p className="font-medium text-white">{u.full_name}</p>
@@ -135,6 +178,7 @@ export function UsersPage() {
                     <button
                       type="button"
                       onClick={() => revokeSessions(u)}
+                      disabled={actionUserId !== null || deleting}
                       className={`${btnSecondaryCls} py-1 px-2.5 text-xs`}
                       title="Force Session Invalidation"
                     >
@@ -143,6 +187,7 @@ export function UsersPage() {
                     <button
                       type="button"
                       onClick={() => toggleStatus(u)}
+                      disabled={actionUserId !== null || deleting}
                       className={`${btnSecondaryCls} py-1 px-2.5 text-xs`}
                     >
                       {u.status === 'ACTIVE' ? (
@@ -159,10 +204,12 @@ export function UsersPage() {
                       type="button"
                       onClick={() => {
                         setError(null);
+                        setDeleteError(null);
+                        setDeleteSuccess(null);
                         setDeleteTarget(u);
                         setDeleteConfirmation('');
                       }}
-                      disabled={u.id === currentUser?.id}
+                      disabled={u.id === currentUser?.id || actionUserId !== null || deleting}
                       className={`${btnSecondaryCls} py-1 px-2.5 text-xs text-rose-300 disabled:cursor-not-allowed disabled:opacity-40`}
                       title={u.id === currentUser?.id
                         ? 'You cannot permanently delete your own account.'
@@ -192,7 +239,7 @@ export function UsersPage() {
             <DepartmentPicker options={departments} value={form.departmentId} onChange={(departmentId) => setForm({ ...form, departmentId })} placeholder="Type a department" ariaLabel="Account department" />
           )}
           <input type="password" required minLength={8} placeholder="Password (min 8 chars) *" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className={inputCls} />
-          <button type="submit" className={`${btnPrimaryCls} w-full`}>Create Account</button>
+          <button type="submit" disabled={creating} className={`${btnPrimaryCls} w-full disabled:cursor-not-allowed disabled:opacity-50`}>{creating ? 'Creating…' : 'Create Account'}</button>
         </form>
       </Modal>
 
@@ -213,6 +260,7 @@ export function UsersPage() {
                 The account for {deleteTarget.full_name} ({deleteTarget.email}) will be permanently removed. A volunteer profile can be deleted only when no retained attendance, enrollment, eligibility, certificate, or other institutional history depends on it. Linked history will never be deleted.
               </p>
             </div>
+            {deleteError && <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/15 p-3 text-sm text-rose-100">{deleteError}</div>}
             <label className="block text-xs font-medium text-zinc-300">
               Type <span className="font-mono text-white">{deleteTarget.email}</span> to confirm
               <input
