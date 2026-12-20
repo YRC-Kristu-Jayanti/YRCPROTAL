@@ -1,8 +1,10 @@
 import serverless from 'serverless-http';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import * as XLSX from 'xlsx';
 import { createBatchSchema } from '@yrc/shared';
-import { createApp } from '../app.js';
+import { createApp, resolveClientIp } from '../app.js';
+import { isRetainedRecordForeignKeyViolation } from '../routes/users.routes.js';
 import type { DbPool } from '../db/client.js';
 import { seedInstitution } from '../db/seed.js';
 import { loadAuthenticatedUser } from '../middleware/auth.js';
@@ -11,6 +13,53 @@ import { hashPassword, verifyPassword } from '../utils/crypto.js';
 import { errorMiddleware } from '../utils/errors.js';
 import { lockRegistrationDetails } from '../utils/registration-lock.js';
 import { createTestPglitePool } from './pglite-adapter.js';
+
+describe('Rate limiter client IP resolution', () => {
+  it('prefers the validated Netlify address and uses only the serverless socket fallback', () => {
+    const headers: Record<string, string> = {
+      'x-nf-client-connection-ip': '203.0.113.10',
+      'x-forwarded-for': '198.51.100.99',
+    };
+    const req = {
+      get: (name: string) => headers[name.toLowerCase()],
+      socket: { remoteAddress: '192.0.2.30' },
+    } as any;
+    expect(resolveClientIp(req)).toBe('203.0.113.10');
+
+    delete headers['x-nf-client-connection-ip'];
+    expect(resolveClientIp(req)).toBe('192.0.2.30');
+
+    headers['x-nf-client-connection-ip'] = 'not-an-ip';
+    expect(resolveClientIp(req)).toBe('192.0.2.30');
+    req.socket.remoteAddress = undefined;
+    expect(resolveClientIp(req)).toBe('unknown');
+  });
+});
+
+describe('Account deletion retained-record constraint classification', () => {
+  it('allows suspension fallback only for known retained-history constraints', () => {
+    expect(isRetainedRecordForeignKeyViolation({
+      code: '23503',
+      constraint: 'academic_enrollments_volunteer_id_fkey',
+    })).toBe(true);
+    expect(isRetainedRecordForeignKeyViolation({
+      code: '23001',
+      constraint: 'attendance_records_marked_by_fkey',
+    })).toBe(true);
+
+    expect(isRetainedRecordForeignKeyViolation({
+      code: '23503',
+      constraint: 'unrelated_audit_actor_fkey',
+    })).toBe(false);
+    expect(isRetainedRecordForeignKeyViolation({
+      code: '23503',
+    })).toBe(false);
+    expect(isRetainedRecordForeignKeyViolation({
+      code: '23505',
+      constraint: 'academic_enrollments_volunteer_id_fkey',
+    })).toBe(false);
+  });
+});
 
 describe('API error diagnostics', () => {
   it('logs sanitized structured diagnostics while returning a generic response', () => {
@@ -65,6 +114,19 @@ describe('API error diagnostics', () => {
       message: 'Input validation failed',
       details: [{ path: 'semesterNumber', message: expect.any(String) }],
     });
+  });
+
+  it('returns a validation response for Zod 4 enum issue codes', () => {
+    const parsed = z.object({ role: z.enum(['ADMIN', 'VOLUNTEER']) }).safeParse({ role: 'UNKNOWN' });
+    expect(parsed.success).toBe(false);
+    if (parsed.success) return;
+
+    const req = { method: 'POST', baseUrl: '/api/v1/users', path: '/', route: { path: '/' } } as any;
+    const res = { locals: {}, status: vi.fn().mockReturnThis(), json: vi.fn() } as any;
+    errorMiddleware(parsed.error, req, res, vi.fn());
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json.mock.calls[0][0].error.code).toBe('VALIDATION_ERROR');
   });
 
   it('returns a validation response for a Zod error created by @yrc/shared', () => {
@@ -223,11 +285,30 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
     const fakePdf = Buffer.from('MZ\x90\x00This is an EXE');
     const pngBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
     const csvWithNull = Buffer.from('name,email\x00evil');
+    const csvWithLateNull = Buffer.concat([Buffer.from('name,email\n'.padEnd(600, 'x')), Buffer.from([0])]);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['name'], ['safe']]), 'Volunteers');
+    const validXlsx = Buffer.from(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+    const truncatedZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
+    const oversizedWorkbook = Buffer.from(validXlsx);
+    let firstCentralEntry = -1;
+    for (let offset = 0; offset + 46 <= oversizedWorkbook.length; offset += 1) {
+      if (oversizedWorkbook.readUInt32LE(offset) === 0x02014b50) {
+        firstCentralEntry = offset;
+        break;
+      }
+    }
+    expect(firstCentralEntry).toBeGreaterThanOrEqual(0);
+    oversizedWorkbook.writeUInt32LE(9 * 1024 * 1024, firstCentralEntry + 24);
 
     expect(verifyMagicBytes(pdfBuf, 'application/pdf')).toBe(true);
     expect(verifyMagicBytes(fakePdf, 'application/pdf')).toBe(false);
     expect(verifyMagicBytes(pngBuf, 'image/png')).toBe(true);
     expect(verifyMagicBytes(csvWithNull, 'text/csv')).toBe(false);
+    expect(verifyMagicBytes(csvWithLateNull, 'text/csv')).toBe(false);
+    expect(verifyMagicBytes(validXlsx, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')).toBe(true);
+    expect(verifyMagicBytes(truncatedZip, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')).toBe(false);
+    expect(verifyMagicBytes(oversizedWorkbook, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')).toBe(false);
   });
 
   it('2a. Concurrent registration operations serialize equivalent formatted mobile numbers', async () => {

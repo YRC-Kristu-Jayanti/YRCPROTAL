@@ -21,11 +21,12 @@ export function UsersPage() {
   const [deleteTarget, setDeleteTarget] = useState<any | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
   const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [actionUserId, setActionUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
-  const [actionUserId, setActionUserId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState({
     email: '',
@@ -81,8 +82,8 @@ export function UsersPage() {
   const toggleStatus = async (u: any) => {
     if (actionUserId !== null) return;
     const next = u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-    setError(null);
     setActionUserId(u.id);
+    setError(null);
     try {
       await api.patch(`/users/${u.id}`, { status: next });
       await load();
@@ -109,17 +110,20 @@ export function UsersPage() {
 
   const permanentlyDeleteUser = async () => {
     if (deleting || !deleteTarget || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
+    setError(null);
     setDeleteError(null);
+    setDeleteSuccess(null);
     setDeleting(true);
     try {
       await api.delete(`/users/${deleteTarget.id}`);
+      setDeleteSuccess('Account permanently deleted.');
       setDeleteTarget(null);
       setDeleteConfirmation('');
       await load();
     } catch (err) {
-      setDeleteError(err instanceof ApiError
-        ? err.message
-        : 'Failed to permanently delete this account.');
+      const message = err instanceof ApiError ? err.message : 'Failed to permanently delete this account.';
+      setDeleteError(message);
+      if (err instanceof ApiError && err.code === 'USER_HAS_RETAINED_RECORDS') await load();
     } finally {
       setDeleting(false);
     }
@@ -138,6 +142,7 @@ export function UsersPage() {
       />
 
       {error && <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200">{error}</div>}
+      {deleteSuccess && <div role="status" className="rounded-xl bg-emerald-500/15 border border-emerald-500/30 p-3 text-xs text-emerald-200">{deleteSuccess}</div>}
 
       <GlassCard className="overflow-hidden p-0">
         {loading ? (
@@ -213,6 +218,7 @@ export function UsersPage() {
                       onClick={() => {
                         setError(null);
                         setDeleteError(null);
+                        setDeleteSuccess(null);
                         setDeleteTarget(u);
                         setDeleteConfirmation('');
                       }}
