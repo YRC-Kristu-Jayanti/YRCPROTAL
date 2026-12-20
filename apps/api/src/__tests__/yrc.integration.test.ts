@@ -132,7 +132,18 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.status).toBe(200);
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
-    expect(res.body.data.databaseSchema).toBe('016_blood_connect_blood_groups.sql');
+    expect(res.body.data.databaseSchema).toBe('018_link_contacts_to_coordinator_accounts.sql');
+  });
+
+  it('1b. Health check blocks deployment while the coordinator contact migration is missing', async () => {
+    await db.query(`DELETE FROM schema_migrations WHERE filename = '018_link_contacts_to_coordinator_accounts.sql'`);
+    try {
+      const response = await client.get('/api/v1/health');
+      expect(response.status).toBe(503);
+      expect(response.body.error.code).toBe('DATABASE_MIGRATIONS_PENDING');
+    } finally {
+      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('018_link_contacts_to_coordinator_accounts.sql') ON CONFLICT DO NOTHING`);
+    }
   });
 
   it('1a. Same-origin cookie requests pass CSRF checks even when the origin is not configured explicitly', async () => {
@@ -1456,6 +1467,124 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(deletedVolunteerAccount.body.message).toContain('permanently deleted');
   });
 
+  it('8b2. User account operations preserve linked contacts and roll back deletion when history is retained', async () => {
+    const stamp = Date.now();
+    const created = await client.post('/api/v1/users', {
+      email: `governance-${stamp}@example.test`, fullName: 'Governance Test Staff', password: 'Password@123',
+      roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(created.status).toBe(201);
+    const staffId = created.body.data.id as string;
+    const initialVersion = await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id = $1', [staffId]);
+
+    expect((await client.patch(`/api/v1/users/${staffId}`, { status: 'SUSPENDED' }, superAdminToken)).status).toBe(200);
+    expect((await db.query<{ status: string }>('SELECT status FROM users WHERE id = $1', [staffId])).rows[0].status).toBe('SUSPENDED');
+    expect((await client.patch(`/api/v1/users/${staffId}`, { status: 'ACTIVE' }, superAdminToken)).status).toBe(200);
+    const revoke = await client.patch(`/api/v1/users/${staffId}`, { invalidateSessions: true }, superAdminToken);
+    expect(revoke.status).toBe(200);
+    const revokedVersion = await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id = $1', [staffId]);
+    expect(revokedVersion.rows[0].token_version).toBeGreaterThan(initialVersion.rows[0].token_version);
+    expect((await client.delete(`/api/v1/users/${staffId}`, superAdminToken)).status).toBe(200);
+
+    const coordinator = await client.post('/api/v1/users', {
+      email: `governance-coordinator-${stamp}@example.test`, fullName: 'Linked Coordinator', password: 'Password@123',
+      roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(coordinator.status).toBe(201);
+    const linkedCard = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId, userId: coordinator.body.data.id, name: 'Untrusted', designation: 'Untrusted', phone: '555-0177', sortOrder: 19,
+    }, superAdminToken);
+    expect(linkedCard.status).toBe(201);
+    expect((await client.delete(`/api/v1/users/${coordinator.body.data.id}`, superAdminToken)).status).toBe(200);
+    const preservedCard = await db.query<{ user_id: string | null; name: string; phone: string | null; sort_order: number }>(
+      'SELECT user_id, name, phone, sort_order FROM department_convenors WHERE id = $1', [linkedCard.body.data.id],
+    );
+    expect(preservedCard.rows[0]).toEqual({ user_id: null, name: 'Linked Coordinator', phone: '555-0177', sort_order: 19 });
+
+    const volunteerRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'VOLUNTEER'`);
+    const volunteerUser = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ($1, 'test-hash', 'No History Volunteer', $2) RETURNING id`,
+      [`governance-volunteer-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
+       VALUES ($1, 'No History Volunteer', $2, $3, 'BCA', $4, $5, $6, '9000000177', $7)`,
+      [volunteerUser.rows[0].id, `GV${stamp}`, csDeptId, batch2026Id, sem1Id, `governance-volunteer-${stamp}@example.test`, `governance-qr-${stamp}`],
+    );
+    expect((await client.delete(`/api/v1/users/${volunteerUser.rows[0].id}`, superAdminToken)).status).toBe(200);
+    expect((await db.query('SELECT id FROM volunteers WHERE user_id = $1', [volunteerUser.rows[0].id])).rows).toHaveLength(0);
+
+    const changedRoleVolunteer = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ($1, 'test-hash', 'Changed Role Volunteer', $2) RETURNING id`,
+      [`governance-role-changed-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
+       VALUES ($1, 'Changed Role Volunteer', $2, $3, 'BCA', $4, $5, $6, '9000000178', $7)`,
+      [changedRoleVolunteer.rows[0].id, `GR${stamp}`, csDeptId, batch2026Id, sem1Id, `governance-role-changed-${stamp}@example.test`, `governance-role-changed-qr-${stamp}`],
+    );
+    const departmentLeaderRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_LEADER'`);
+    await db.query('UPDATE users SET role_id = $1 WHERE id = $2', [departmentLeaderRole.rows[0].id, changedRoleVolunteer.rows[0].id]);
+    expect((await client.delete(`/api/v1/users/${changedRoleVolunteer.rows[0].id}`, superAdminToken)).status).toBe(200);
+    expect((await db.query('SELECT id FROM volunteers WHERE user_id = $1', [changedRoleVolunteer.rows[0].id])).rows).toHaveLength(0);
+
+    const self = await client.get('/api/v1/auth/me', superAdminToken);
+    expect((await client.delete(`/api/v1/users/${self.body.data.user.id}`, superAdminToken)).status).toBe(400);
+
+    const actor = await client.post('/api/v1/users', {
+      email: `governance-actor-${stamp}@example.test`, fullName: 'Governance Test Actor', password: 'Password@123',
+      roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(actor.status).toBe(201);
+    const actorRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
+    const managePermission = await db.query<{ id: string }>(`SELECT id FROM permissions WHERE code = 'users:manage'`);
+    const existingGrant = await db.query('SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission_id = $2', [actorRole.rows[0].id, managePermission.rows[0].id]);
+    await db.query('INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [actorRole.rows[0].id, managePermission.rows[0].id]);
+    const actorLogin = await client.post('/api/v1/auth/login', { email: `governance-actor-${stamp}@example.test`, password: 'Password@123' });
+    expect(actorLogin.status).toBe(200);
+    const activeSuperAdmin = await db.query<{ id: string }>(`SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN' AND u.status = 'ACTIVE'`);
+    expect(activeSuperAdmin.rows).toHaveLength(1);
+    const lastAdminDelete = await client.delete(`/api/v1/users/${activeSuperAdmin.rows[0].id}`, actorLogin.body.data.accessToken);
+    expect(lastAdminDelete.status).toBe(409);
+    expect(lastAdminDelete.body.error.code).toBe('LAST_ACTIVE_SUPER_ADMIN');
+    if (existingGrant.rows.length === 0) {
+      await db.query('DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2', [actorRole.rows[0].id, managePermission.rows[0].id]);
+    }
+    expect((await client.delete(`/api/v1/users/${actor.body.data.id}`, superAdminToken)).status).toBe(200);
+
+    const retainedUser = await db.query<{ id: string; department_id: string }>(
+      `SELECT u.id, v.department_id FROM volunteers v JOIN users u ON u.id = v.user_id WHERE v.id = $1`, [vol2026Id],
+    );
+    const staffRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_LEADER'`);
+    const retainedVolunteerCard = await db.query<{ id: string }>(
+      `INSERT INTO department_convenors (department_id, user_id, name, designation, phone, sort_order)
+       VALUES ($1, $2, 'Retained Volunteer Contact', 'Department Leader', '555-0199', 20) RETURNING id`,
+      [retainedUser.rows[0].department_id, retainedUser.rows[0].id],
+    );
+    await db.query('UPDATE users SET role_id = $1 WHERE id = $2', [staffRole.rows[0].id, retainedUser.rows[0].id]);
+    const priorDeleteAudits = await db.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM audit_logs WHERE action = 'USER_PERMANENTLY_DELETED' AND entity_id = $1`, [retainedUser.rows[0].id],
+    );
+    try {
+      const blocked = await client.delete(`/api/v1/users/${retainedUser.rows[0].id}`, superAdminToken);
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
+      expect(blocked.body.error.message).toMatch(/history must be retained|institutional history/i);
+      expect((await db.query('SELECT id FROM users WHERE id = $1', [retainedUser.rows[0].id])).rows).toHaveLength(1);
+      expect((await db.query('SELECT id FROM volunteers WHERE id = $1', [vol2026Id])).rows).toHaveLength(1);
+      expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM department_convenors WHERE id = $1', [retainedVolunteerCard.rows[0].id])).rows[0].user_id).toBe(retainedUser.rows[0].id);
+      const deleteAudits = await db.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM audit_logs WHERE action = 'USER_PERMANENTLY_DELETED' AND entity_id = $1`, [retainedUser.rows[0].id],
+      );
+      expect(deleteAudits.rows[0].count).toBe(priorDeleteAudits.rows[0].count);
+    } finally {
+      await db.query('UPDATE users SET role_id = $1 WHERE id = $2', [volunteerRole.rows[0].id, retainedUser.rows[0].id]);
+      await db.query('DELETE FROM department_convenors WHERE id = $1', [retainedVolunteerCard.rows[0].id]);
+    }
+  });
+
   it('8c. Assigned department managers maintain contact cards visible to their volunteers', async () => {
     await db.query(`UPDATE users SET mobile_number = '9876500088' WHERE email = 'comm.admin@kristujayanti.com'`);
     const coordinatorAccounts = await client.get('/api/v1/convenors/accounts', commAdminToken);
@@ -1463,6 +1592,8 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const coordinator = coordinatorAccounts.body.data.find((account: { email: string }) => account.email === 'comm.admin@kristujayanti.com');
     expect(coordinator).toBeDefined();
     expect(coordinator.password_hash).toBeUndefined();
+    const superAdminAccount = coordinatorAccounts.body.data.find((account: { role_code: string; department_id: string }) => account.role_code === 'SUPER_ADMIN' && account.department_id === commDeptId);
+    expect(superAdminAccount).toBeDefined();
     const linked = await client.post('/api/v1/convenors', {
       departmentId: commDeptId,
       userId: coordinator.id,
@@ -1472,6 +1603,20 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     }, commAdminToken);
     expect(linked.status).toBe(201);
     expect(linked.body.data).toMatchObject({ name: coordinator.full_name, email: coordinator.email, phone: coordinator.mobile_number });
+    const linkedSuperAdmin = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId,
+      userId: superAdminAccount.id,
+      name: 'untrusted client value',
+      designation: 'untrusted client value',
+      phone: '555-0101',
+    }, commAdminToken);
+    expect(linkedSuperAdmin.status).toBe(201);
+    expect(linkedSuperAdmin.body.data).toMatchObject({
+      user_id: superAdminAccount.id,
+      name: superAdminAccount.full_name,
+      designation: superAdminAccount.role_name,
+      phone: '555-0101',
+    });
     const duplicateLink = await client.post('/api/v1/convenors', {
       departmentId: commDeptId, userId: coordinator.id, name: coordinator.full_name, designation: coordinator.role_name,
     }, commAdminToken);
@@ -1490,11 +1635,35 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(created.status).toBe(201);
     expect(created.body.data.updated_at).toBeTruthy();
 
+    const caDepartment = await db.query<{ id: string }>(`SELECT id FROM departments WHERE code = 'CA'`);
+    expect(caDepartment.rows[0]).toBeDefined();
+    const csContact = await client.post('/api/v1/convenors', {
+      departmentId: csDeptId, name: 'Computational Studies Contact', designation: 'Department Leader', phone: '9000000002', email: 'cs-contact@example.test',
+    }, csAdminToken);
+    const caContact = await client.post('/api/v1/convenors', {
+      departmentId: caDepartment.rows[0].id, name: 'Computer Applications Contact', designation: 'Joint Secretary', phone: '9000000003', email: 'ca-contact@example.test',
+    }, superAdminToken);
+    expect(csContact.status).toBe(201);
+    expect(caContact.status).toBe(201);
+
+    // The volunteer's own department determines the result; CA and CS share
+    // the departments configured in department_access_group_members.
+    await db.query('UPDATE volunteers SET department_id = $1 WHERE id = $2', [csDeptId, vol2027Id]);
+    const csVolunteerContacts = await client.get('/api/v1/convenors', vol2027Token);
+    expect(csVolunteerContacts.body.data.map((contact: { id: string }) => contact.id)).toEqual(expect.arrayContaining([csContact.body.data.id, caContact.body.data.id]));
+    expect(csVolunteerContacts.body.data).toContainEqual(expect.objectContaining({ id: csContact.body.data.id, phone: '9000000002', email: 'cs-contact@example.test' }));
+    expect(csVolunteerContacts.body.data).toContainEqual(expect.objectContaining({ id: caContact.body.data.id, phone: '9000000003', email: 'ca-contact@example.test' }));
+    expect(csVolunteerContacts.body.data.map((contact: { id: string }) => contact.id)).not.toContain(created.body.data.id);
+    expect((await client.get(`/api/v1/convenors?departmentId=${commDeptId}`, vol2027Token)).status).toBe(403);
+    await db.query('UPDATE volunteers SET department_id = $1 WHERE id = $2', [commDeptId, vol2027Id]);
+
     const volunteerContacts = await client.get('/api/v1/convenors', vol2027Token);
     expect(volunteerContacts.status).toBe(200);
     expect(volunteerContacts.body.data).toContainEqual(
       expect.objectContaining({ id: created.body.data.id, updated_at: created.body.data.updated_at, phone: null }),
     );
+    expect(volunteerContacts.body.data.map((contact: { id: string }) => contact.id)).not.toContain(csContact.body.data.id);
+    expect(volunteerContacts.body.data.map((contact: { id: string }) => contact.id)).not.toContain(caContact.body.data.id);
     const publicContact = volunteerContacts.body.data.find((contact: { id: string }) => contact.id === linked.body.data.id);
     expect(publicContact).toMatchObject({ name: coordinator.full_name, designation: coordinator.role_name, email: coordinator.email, phone: coordinator.mobile_number });
 
@@ -1596,8 +1765,18 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(updated.status).toBe(200);
     expect(updated.body.data.sort_order).toBe(8);
     expect(updated.body.data.updated_at).toBeTruthy();
-    expect((await client.delete(`/api/v1/convenors/${created.body.data.id}`, commAdminToken)).status).toBe(200);
-    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, commAdminToken)).status).toBe(200);
+    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, vol2027Token)).status).toBe(403);
+    expect((await client.delete(`/api/v1/convenors/${linked.body.data.id}`, csAdminToken)).status).toBe(403);
+    const removedLinked = await client.delete(`/api/v1/convenors/${linked.body.data.id}`, commAdminToken);
+    expect(removedLinked.status).toBe(200);
+    expect(removedLinked.body.data).toMatchObject({ id: linked.body.data.id, removed: true });
+    expect((await db.query('SELECT id FROM department_convenors WHERE id = $1', [linked.body.data.id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [coordinator.id])).rows).toHaveLength(1);
+    const removedManual = await client.delete(`/api/v1/convenors/${created.body.data.id}`, commAdminToken);
+    expect(removedManual.status).toBe(200);
+    expect((await db.query('SELECT id FROM department_convenors WHERE id = $1', [created.body.data.id])).rows).toHaveLength(0);
+    expect((await client.delete(`/api/v1/convenors/${linkedSuperAdmin.body.data.id}`, commAdminToken)).status).toBe(200);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [superAdminAccount.id])).rows).toHaveLength(1);
   });
 
   it('8e. Explicit registration batches win over inferred years and archived batches reject applications', async () => {
@@ -2149,5 +2328,59 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(departmentDashboard.status).toBe(200);
     expect(departmentDashboard.body.data.volunteersRequiringAttention
       .filter((volunteer: { id: string }) => volunteer.id === vol2026Id)).toHaveLength(1);
+  });
+
+  it('8j. Removing a student convenor revokes only the assignment and preserves the volunteer account', async () => {
+    const before = await db.query<{ user_id: string; email: string; token_version: number }>(
+      `SELECT u.id AS user_id, u.email, u.token_version
+       FROM volunteers v JOIN users u ON u.id = v.user_id
+       WHERE v.registration_number = '27BTEST998'`,
+    );
+    expect(before.rows).toHaveLength(1);
+    const user = before.rows[0];
+
+    const assigned = await client.post(`/api/v1/departments/${commDeptId}/assignments`, {
+      email: user.email,
+      roleCode: 'DEPARTMENT_LEADER',
+      accountMode: 'existing',
+    }, superAdminToken);
+    expect(assigned.status).toBe(201);
+    const assignment = await db.query<{ id: string }>(
+      `SELECT id FROM department_assignments
+       WHERE user_id = $1 AND department_id = $2 AND is_active = TRUE`,
+      [user.user_id, commDeptId],
+    );
+    expect(assignment.rows).toHaveLength(1);
+
+    const refreshedStudentSession = await client.post('/api/v1/auth/login', {
+      email: user.email,
+      password: 'Volunteer@123',
+    });
+    expect(refreshedStudentSession.status).toBe(200);
+    expect((await client.delete(`/api/v1/departments/${commDeptId}/assignments/${assignment.rows[0].id}`, refreshedStudentSession.body.data.accessToken)).status).toBe(403);
+
+    const coordinatorSession = await client.post('/api/v1/auth/login', {
+      email: 'comm.admin@kristujayanti.com',
+      password: 'Password@123',
+    });
+    expect(coordinatorSession.status).toBe(200);
+    const removed = await client.delete(`/api/v1/departments/${commDeptId}/assignments/${assignment.rows[0].id}`, coordinatorSession.body.data.accessToken);
+    expect(removed.status).toBe(200);
+    expect(removed.body.message).toBe('Department assignment revoked.');
+
+    const after = await db.query<{ user_id: string; volunteer_id: string; role_code: string; assignment_active: boolean; token_version: number }>(
+      `SELECT u.id AS user_id, v.id AS volunteer_id, r.code AS role_code,
+              da.is_active AS assignment_active, u.token_version
+       FROM users u
+       JOIN volunteers v ON v.user_id = u.id
+       JOIN roles r ON r.id = u.role_id
+       JOIN department_assignments da ON da.user_id = u.id AND da.id = $2
+       WHERE u.id = $1`,
+      [user.user_id, assignment.rows[0].id],
+    );
+    expect(after.rows).toHaveLength(1);
+    expect(after.rows[0]).toMatchObject({ user_id: user.user_id, role_code: 'VOLUNTEER', assignment_active: false });
+    expect(after.rows[0].volunteer_id).toBeTruthy();
+    expect(after.rows[0].token_version).toBeGreaterThan(user.token_version);
   });
 });

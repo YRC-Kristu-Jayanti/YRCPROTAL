@@ -288,8 +288,9 @@ usersRouter.delete(
           }
         }
 
-        // A volunteer profile can outlive a role change. Lock and inspect it
-        // independently of the user's current role before attempting deletion.
+        // A role change does not erase the underlying volunteer profile. Lock it
+        // by account id regardless of the account's current role; RESTRICT foreign
+        // keys on historical records decide whether that profile can be removed.
         const volunteer = await tx.query<{ id: string }>(
           'SELECT id FROM volunteers WHERE user_id = $1 FOR UPDATE',
           [target.id],
@@ -305,7 +306,7 @@ usersRouter.delete(
           action: 'USER_PERMANENTLY_DELETED',
           entityType: 'user',
           entityId: target.id,
-          metadata: { roleCode: target.role_code },
+          metadata: { roleCode: target.role_code, hadVolunteerProfile: Boolean(volunteerId) },
           req,
         });
 
@@ -317,6 +318,13 @@ usersRouter.delete(
       });
     } catch (err) {
       const databaseError = err as { code?: string; constraint?: string };
+      if (databaseError.code === '42P01' || databaseError.code === '42703') {
+        throw new AppError(
+          503,
+          'DATABASE_MIGRATIONS_PENDING',
+          'Account deletion requires the current database schema. Apply all pending migrations, including 018_link_contacts_to_coordinator_accounts.sql, then retry.',
+        );
+      }
       if (isRetainedRecordForeignKeyViolation(databaseError)) {
         // The delete transaction has rolled back in full. Keep the volunteer
         // and all institutional records, but block account access and invalidate
@@ -359,7 +367,7 @@ usersRouter.delete(
         throw new AppError(
           409,
           'USER_HAS_RETAINED_RECORDS',
-          'This account is linked to retained institutional records. No historical records were deleted and the account was suspended.',
+          'This account is linked to institutional history that must be retained. No historical records were deleted and the account was suspended.',
         );
       }
       throw err;

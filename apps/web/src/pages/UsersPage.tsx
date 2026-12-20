@@ -40,8 +40,8 @@ export function UsersPage() {
     setLoading(true);
     setListError(null);
     try {
-      const d = await api.get<{ users: any[] }>('/users');
-      setUsers(d.users);
+      const result = await api.get<{ users: any[] }>('/users');
+      setUsers(result.users);
     } catch (err) {
       setListError(err instanceof ApiError ? err.message : 'Could not load user accounts. Please try again.');
     } finally {
@@ -50,15 +50,18 @@ export function UsersPage() {
   };
 
   useEffect(() => {
-    load();
+    void load();
     api.get<any[]>('/departments').then((depts) => {
       setDepartments(depts);
-      setForm((f) => ({ ...f, departmentId: depts[0]?.id ?? '' }));
-    }).catch((err) => setError(err instanceof ApiError ? err.message : 'Could not load departments.'));
+      setForm((f) => ({ ...f, departmentId: f.departmentId || depts[0]?.id || '' }));
+    }).catch((err) => {
+      setError(err instanceof ApiError ? err.message : 'Could not load departments for account creation.');
+    });
   }, []);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     setError(null);
     setCreating(true);
     try {
@@ -77,6 +80,7 @@ export function UsersPage() {
   };
 
   const toggleStatus = async (u: any) => {
+    if (actionUserId !== null) return;
     const next = u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
     setActionUserId(u.id);
     setError(null);
@@ -91,20 +95,21 @@ export function UsersPage() {
   };
 
   const revokeSessions = async (u: any) => {
-    setActionUserId(u.id);
+    if (actionUserId !== null) return;
     setError(null);
+    setActionUserId(u.id);
     try {
       await api.patch(`/users/${u.id}`, { invalidateSessions: true });
       await load();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to revoke this account’s sessions.');
+      setError(err instanceof ApiError ? err.message : 'Failed to revoke sessions for this account.');
     } finally {
       setActionUserId(null);
     }
   };
 
   const permanentlyDeleteUser = async () => {
-    if (!deleteTarget || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
+    if (deleting || !deleteTarget || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
     setError(null);
     setDeleteError(null);
     setDeleteSuccess(null);
@@ -130,7 +135,7 @@ export function UsersPage() {
         title="User & Role Governance"
         subtitle="Create, suspend, and manage institutional YRC user accounts and session security"
         actions={
-          <button type="button" onClick={() => setCreateOpen(true)} className={btnPrimaryCls}>
+          <button type="button" onClick={() => setCreateOpen(true)} disabled={creating} className={`${btnPrimaryCls} disabled:cursor-not-allowed disabled:opacity-50`}>
             <Plus className="w-4 h-4" /> Create Staff / Leader Account
           </button>
         }
@@ -138,9 +143,19 @@ export function UsersPage() {
 
       {error && <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200">{error}</div>}
       {deleteSuccess && <div role="status" className="rounded-xl bg-emerald-500/15 border border-emerald-500/30 p-3 text-xs text-emerald-200">{deleteSuccess}</div>}
-      {listError && <div role="alert" className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200">{listError}</div>}
 
       <GlassCard className="overflow-hidden p-0">
+        {loading ? (
+          <div role="status" className="p-8 text-center text-sm text-zinc-400">Loading user accounts…</div>
+        ) : listError ? (
+          <div role="alert" className="m-5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
+            <p className="font-semibold">User accounts could not be loaded</p>
+            <p className="mt-1">{listError}</p>
+            <button type="button" onClick={() => void load()} className={`${btnSecondaryCls} mt-3`}>Retry</button>
+          </div>
+        ) : users.length === 0 ? (
+          <div className="p-8 text-center text-sm text-zinc-400">No institutional user accounts found.</div>
+        ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-white/[0.04] text-zinc-400 uppercase tracking-wider border-b border-white/10">
@@ -154,9 +169,7 @@ export function UsersPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.06]">
-              {loading && <tr><td colSpan={6} className="px-4 py-8 text-center text-zinc-400">Loading accounts…</td></tr>}
-              {!loading && !listError && users.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-zinc-400">No accounts found.</td></tr>}
-              {!loading && !listError && users.map((u) => (
+              {users.map((u) => (
                 <tr key={u.id} className="hover:bg-white/[0.03]">
                   <td className="px-4 py-3">
                     <p className="font-medium text-white">{u.full_name}</p>
@@ -177,16 +190,16 @@ export function UsersPage() {
                   <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
                     <button
                       type="button"
-                      onClick={() => revokeSessions(u)}
+                      onClick={() => void revokeSessions(u)}
                       disabled={actionUserId !== null || deleting}
                       className={`${btnSecondaryCls} py-1 px-2.5 text-xs`}
                       title="Force Session Invalidation"
                     >
-                      <KeyRound className="w-3 h-3" /> Revoke
+                      <KeyRound className="w-3 h-3" /> {actionUserId === u.id ? 'Working…' : 'Revoke'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => toggleStatus(u)}
+                      onClick={() => void toggleStatus(u)}
                       disabled={actionUserId !== null || deleting}
                       className={`${btnSecondaryCls} py-1 px-2.5 text-xs`}
                     >
@@ -223,9 +236,10 @@ export function UsersPage() {
             </tbody>
           </table>
         </div>
+        )}
       </GlassCard>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Institutional Account">
+      <Modal open={createOpen} onClose={() => { if (!creating) setCreateOpen(false); }} title="Create Institutional Account">
         <form onSubmit={handleCreate} className="space-y-3">
           <input required placeholder="Full Name *" value={form.fullName} onChange={(e) => setForm({ ...form, fullName: e.target.value })} className={inputCls} />
           <input type="email" required placeholder="Institutional Email *" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className={inputCls} />

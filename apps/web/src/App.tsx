@@ -118,7 +118,7 @@ export function App() {
           >
             <Route index element={<Navigate to="/dashboard" replace />} />
             <Route path="dashboard" element={<DashboardPage />} />
-            <Route path="convenors" element={<ConvenorsPage />} />
+            <Route path="convenors" element={<ProtectedRoute disallowVolunteer><ConvenorsPage /></ProtectedRoute>} />
             <Route
               path="departments"
               element={
