@@ -15,6 +15,7 @@ export type RoleCode = (typeof ROLES)[keyof typeof ROLES];
 
 export const PERMISSIONS = {
   USERS_MANAGE: 'users:manage',
+  USERS_DELETE_ASSIGNED: 'users:delete_assigned',
   USERS_RESET_PASSWORDS: 'users:reset_passwords',
   DEPARTMENTS_CREATE_EDIT: 'departments:create_edit',
   DEPARTMENTS_VIEW_ALL: 'departments:view_all',

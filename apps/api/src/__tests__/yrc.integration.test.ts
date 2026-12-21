@@ -21,7 +21,6 @@ interface TestResponse {
 
 function createInProcessClient(app: ReturnType<typeof createApp>) {
   const handler = serverless(app);
-  const loginPasswords = new Map<string, string>();
 
   async function send(
     method: string,
@@ -80,23 +79,9 @@ function createInProcessClient(app: ReturnType<typeof createApp>) {
 
   return {
     get: (path: string, token?: string) => send('GET', path, { token }),
-    post: async (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => {
-      const response = await send('POST', path, { body, token, headers });
-      if (path === '/api/v1/auth/login' && response.body?.data?.accessToken && typeof (body as { password?: unknown })?.password === 'string') {
-        loginPasswords.set(response.body.data.accessToken, (body as { password: string }).password);
-      }
-      return response;
-    },
+    post: (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => send('POST', path, { body, token, headers }),
     patch: (path: string, body?: unknown, token?: string) => send('PATCH', path, { body, token }),
-    delete: (path: string, token?: string, currentPassword?: string) => send('DELETE', path, {
-      token,
-      ...(path.startsWith('/api/v1/users/') ? {
-        body: {
-          reason: 'Disposable account governance regression test.',
-          currentPassword: currentPassword ?? loginPasswords.get(token ?? '') ?? 'test-only-password-123',
-        },
-      } : {}),
-    }),
+    delete: (path: string, token?: string) => send('DELETE', path, { token }),
     deleteWithoutBody: (path: string, token?: string) => send('DELETE', path, { token }),
     deleteWithBody: (path: string, body: unknown, token?: string) => send('DELETE', path, { token, body }),
   };
@@ -154,17 +139,17 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.status).toBe(200);
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
-    expect(res.body.data.databaseSchema).toBe('018_link_contacts_to_coordinator_accounts.sql');
+    expect(res.body.data.databaseSchema).toBe('021_scoped_account_deletion_permission.sql');
   });
 
   it('1b. Health check blocks deployment while the coordinator contact migration is missing', async () => {
-    await db.query(`DELETE FROM schema_migrations WHERE filename = '018_link_contacts_to_coordinator_accounts.sql'`);
+    await db.query(`DELETE FROM schema_migrations WHERE filename = '021_scoped_account_deletion_permission.sql'`);
     try {
       const response = await client.get('/api/v1/health');
       expect(response.status).toBe(503);
       expect(response.body.error.code).toBe('DATABASE_MIGRATIONS_PENDING');
     } finally {
-      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('018_link_contacts_to_coordinator_accounts.sql') ON CONFLICT DO NOTHING`);
+      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('021_scoped_account_deletion_permission.sql') ON CONFLICT DO NOTHING`);
     }
   });
 
@@ -1253,8 +1238,10 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
   it('8b2. Permanent deletion preserves academic and institutional history instead of suspending the account', async () => {
     const migration019 = await db.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM schema_migrations WHERE filename = '019_preserve_history_on_account_deletion.sql'");
     const migration020 = await db.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM schema_migrations WHERE filename = '020_durable_file_storage.sql'");
+    const migration021 = await db.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM schema_migrations WHERE filename = '021_scoped_account_deletion_permission.sql'");
     expect(migration019.rows[0].count).toBe(1);
     expect(migration020.rows[0].count).toBe(0);
+    expect(migration021.rows[0].count).toBe(1);
     const stamp = Date.now();
     const created = await client.post('/api/v1/users', {
       email: `governance-${stamp}@example.test`, fullName: 'Governance Test Staff', password: 'Password@123',
@@ -1492,11 +1479,6 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const self = await client.get('/api/v1/auth/me', superAdminToken);
     expect((await client.delete(`/api/v1/users/${self.body.data.user.id}`, superAdminToken)).status).toBe(400);
 
-    const actorRolePermission = await db.query<{ id: string }>("SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'");
-    const usersManagePermission = await db.query<{ id: string }>("SELECT id FROM permissions WHERE code = 'users:manage'");
-    const priorUsersManageGrant = await db.query("SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission_id = $2", [actorRolePermission.rows[0].id, usersManagePermission.rows[0].id]);
-    if (priorUsersManageGrant.rows.length === 0) await db.query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)", [actorRolePermission.rows[0].id, usersManagePermission.rows[0].id]);
-
     const actor = await client.post('/api/v1/users', {
       email: `governance-actor-${stamp}@example.test`, fullName: 'Governance Test Actor', password: 'Password@123',
       roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
@@ -1532,9 +1514,58 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       await db.query('DELETE FROM department_assignments WHERE user_id = $1 AND department_id = $2', [activeSuperAdmin.rows[0].id, commDeptId]);
     }
     expect((await client.delete(`/api/v1/users/${actor.body.data.id}`, superAdminToken)).status).toBe(200);
-    if (priorUsersManageGrant.rows.length === 0) await db.query("DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2", [actorRolePermission.rows[0].id, usersManagePermission.rows[0].id]);
+  });
 
+  it('8b3a. Department Admin deletion is granted only for managed department scope', async () => {
+    const stamp = Date.now();
+    const departmentAdminPermissions = await db.query<{ code: string }>(
+      `SELECT p.code FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+       JOIN permissions p ON p.id = rp.permission_id WHERE r.code = 'DEPARTMENT_ADMIN'`,
+    );
+    expect(departmentAdminPermissions.rows.map((permission) => permission.code)).toContain('users:delete_assigned');
+    expect(departmentAdminPermissions.rows.map((permission) => permission.code)).not.toContain('users:manage');
 
+    const createStaff = async (email: string, departmentId: string) => {
+      const created = await client.post('/api/v1/users', {
+        email, fullName: 'Scoped Deletion Fixture', password: 'Password@123',
+        roleCode: 'DEPARTMENT_LEADER', departmentId,
+      }, superAdminToken);
+      expect(created.status).toBe(201);
+      return created.body.data.id as string;
+    };
+    const inScopeId = await createStaff(`scoped-delete-${stamp}@example.test`, commDeptId);
+    const outOfScopeId = await createStaff(`outscope-delete-${stamp}@example.test`, csDeptId);
+
+    const listed = await client.get('/api/v1/users', commAdminToken);
+    expect(listed.status).toBe(200);
+    expect(listed.body.data.users.map((user: { id: string }) => user.id)).toContain(inScopeId);
+    expect(listed.body.data.users.map((user: { id: string }) => user.id)).not.toContain(outOfScopeId);
+
+    expect((await client.get(`/api/v1/users/${inScopeId}/deletion-impact`, commAdminToken)).status).toBe(200);
+    expect((await client.get(`/api/v1/users/${outOfScopeId}/deletion-impact`, commAdminToken)).status).toBe(404);
+    const outsideDelete = await client.delete(`/api/v1/users/${outOfScopeId}`, commAdminToken);
+    expect(outsideDelete.status).toBe(403);
+    expect(outsideDelete.body.error.code).toBe('USER_OUTSIDE_DEPARTMENT_SCOPE');
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [outOfScopeId])).rows).toHaveLength(1);
+
+    const inScopeDelete = await client.delete(`/api/v1/users/${inScopeId}`, commAdminToken);
+    expect(inScopeDelete.status, JSON.stringify(inScopeDelete.body)).toBe(200);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [inScopeId])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [outOfScopeId])).rows).toHaveLength(1);
+
+    const unauthorizedVolunteer = await client.delete(`/api/v1/users/${outOfScopeId}`, vol2027Token);
+    expect(unauthorizedVolunteer.status).toBe(403);
+    const leader = await client.post('/api/v1/users', {
+      email: `unauthorized-role-${stamp}@example.test`, fullName: 'Unauthorized Role Fixture',
+      password: 'Password@123', roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(leader.status).toBe(201);
+    const leaderLogin = await client.post('/api/v1/auth/login', {
+      email: `unauthorized-role-${stamp}@example.test`, password: 'Password@123',
+    });
+    expect(leaderLogin.status).toBe(200);
+    expect((await client.delete(`/api/v1/users/${outOfScopeId}`, leaderLogin.body.data.accessToken)).status).toBe(403);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [outOfScopeId])).rows).toHaveLength(1);
   });
 
   it('8b3. Staff role deletion revokes department assignments and detaches coordinator history', async () => {
@@ -1605,7 +1636,11 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
   it('8b4. User management reports deletion success only after API resolution and reports failures', async () => {
     const usersPage = await readFile(path.resolve(process.cwd(), '../../apps/web/src/pages/UsersPage.tsx'), 'utf8');
-    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`, { reason: deleteReason.trim(), currentPassword: deletePassword })');
+    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`)');
+    expect(usersPage).not.toContain('deletePassword');
+    expect(usersPage).not.toContain('deleteReason');
+    expect(usersPage).not.toContain('Current password');
+    expect(usersPage).not.toContain('Mandatory deletion reason');
     const successState = usersPage.indexOf("setDeleteSuccess('Account permanently deleted.')");
     const catchBlock = usersPage.indexOf('} catch (err) {', deleteCall);
     const deleteError = usersPage.indexOf('setDeleteError(message)', catchBlock);
@@ -1727,14 +1762,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(selfDelete.status).toBe(400);
     expect(selfDelete.body.error.code).toBe('SELF_DELETE_BLOCKED');
 
-    // Temporarily grant the test actor the existing permission to exercise the
-    // last-active-Super-Admin guard through the same API route.
     const tempRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
-    const manageUsersPermission = await db.query<{ id: string }>(`SELECT id FROM permissions WHERE code = 'users:manage'`);
-    await db.query(
-      `INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-      [tempRole.rows[0].id, manageUsersPermission.rows[0].id],
-    );
     const guardEmail = `delete.guard.${Date.now()}@example.test`;
     const guardActor = await client.post('/api/v1/users', {
       email: guardEmail,
@@ -1752,7 +1780,6 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const lastAdminDelete = await client.delete(`/api/v1/users/${superAdminId}`, guardLogin.body.data.accessToken);
     expect(lastAdminDelete.status).toBe(403);
     expect(lastAdminDelete.body.error.code).toBe('USER_OUTSIDE_DEPARTMENT_SCOPE');
-    await db.query(`DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2`, [tempRole.rows[0].id, manageUsersPermission.rows[0].id]);
     expect((await client.delete(`/api/v1/users/${guardActor.body.data.id}`, superAdminToken)).status).toBe(200);
 
     const directoryRoles = [

@@ -1,14 +1,14 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
-import { extractBearerOrCookieToken, requireAuth, requirePermission } from '../middleware/auth.js';
+import { extractBearerOrCookieToken, requireAnyPermission, requireAuth, requirePermission } from '../middleware/auth.js';
 import { recordAuditLog } from '../utils/audit.js';
-import { hashPassword, verifyAccessToken, verifyPassword } from '../utils/crypto.js';
+import { hashPassword, verifyAccessToken } from '../utils/crypto.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
 export const usersRouter = Router();
 
-usersRouter.use(requireAuth, requirePermission(PERMISSIONS.USERS_MANAGE));
+usersRouter.use(requireAuth);
 
 function hasPermission(req: Request, permission: string): boolean {
   return req.authUser?.permissions.includes(permission) ?? false;
@@ -16,14 +16,17 @@ function hasPermission(req: Request, permission: string): boolean {
 
 function assertCanReviewUsers(req: Request): void {
   const user = req.authUser!;
+  if (user.role === ROLES.DEPARTMENT_ADMIN) {
+    if (hasPermission(req, PERMISSIONS.USERS_DELETE_ASSIGNED)) return;
+    throw new AppError(403, 'FORBIDDEN', 'You are not authorised to manage user accounts.');
+  }
   if (hasPermission(req, PERMISSIONS.USERS_MANAGE)) return;
-  if (user.role === ROLES.DEPARTMENT_ADMIN && hasPermission(req, PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED)) return;
   throw new AppError(403, 'FORBIDDEN', 'You are not authorised to manage user accounts.');
 }
 
 function scopedUserPredicate(req: Request, userAlias: string, params: unknown[]): string | undefined {
   const user = req.authUser!;
-  if (hasPermission(req, PERMISSIONS.USERS_MANAGE)) return undefined;
+  if (user.role !== ROLES.DEPARTMENT_ADMIN && hasPermission(req, PERMISSIONS.USERS_MANAGE)) return undefined;
   assertCanReviewUsers(req);
   params.push(user.departmentIds);
   const index = params.length;
@@ -49,6 +52,7 @@ function scopedUserPredicate(req: Request, userAlias: string, params: unknown[])
 
 usersRouter.get(
   '/',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     const search = (req.query.search as string | undefined)?.trim() ?? '';
     const roleFilter = (req.query.role as string | undefined)?.trim() ?? '';
@@ -69,6 +73,8 @@ usersRouter.get(
       where.push(`u.status = $${params.length}`);
     }
 
+    const scopedUserSql = scopedUserPredicate(req, 'u', params);
+    if (scopedUserSql) where.push(scopedUserSql);
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = await req.db.query(
       `SELECT u.id, u.email, u.full_name, u.status, u.last_login_at, u.created_at,
@@ -96,6 +102,7 @@ usersRouter.get(
 
 usersRouter.post(
   '/',
+  requirePermission(PERMISSIONS.USERS_MANAGE),
   asyncHandler(async (req, res) => {
     const input = z
       .object({
@@ -153,6 +160,7 @@ usersRouter.post(
 
 usersRouter.patch(
   '/:id',
+  requirePermission(PERMISSIONS.USERS_MANAGE),
   asyncHandler(async (req, res) => {
     const userId = z.string().uuid().parse(req.params.id);
     const input = z
@@ -266,6 +274,7 @@ usersRouter.patch(
 
 usersRouter.get(
   '/:id/deletion-impact',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     assertCanReviewUsers(req);
     const userId = z.string().uuid().parse(req.params.id);
@@ -334,29 +343,9 @@ usersRouter.get(
 
 usersRouter.delete(
   '/:id',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     const userId = z.string().uuid().parse(req.params.id);
-    const parsedReason = z.object({
-      reason: z.string().trim().min(10).max(1000),
-      currentPassword: z.string().min(1).max(128),
-    }).safeParse(req.body);
-    if (!parsedReason.success) {
-      const reasonIssue = parsedReason.error.issues.some((issue) => issue.path[0] === 'reason');
-      const failureCategory = reasonIssue ? 'DELETION_REASON_REQUIRED' : 'PASSWORD_REVERIFICATION_REQUIRED';
-      await recordAuditLog(req.db, {
-        actorUserId: req.authUser!.id,
-        action: 'USER_PERMANENT_DELETION_FAILED',
-        entityType: 'user',
-        entityId: userId,
-        metadata: { outcome: 'FAILED', failureCategory, initiatingRole: req.authUser!.role },
-        req,
-      });
-      if (!reasonIssue) {
-        throw new AppError(400, 'PASSWORD_REVERIFICATION_REQUIRED', 'Enter your current password to verify this deletion.');
-      }
-      throw new AppError(400, 'DELETION_REASON_REQUIRED', 'Enter a deletion reason of at least 10 characters.');
-    }
-    const { reason, currentPassword } = parsedReason.data;
     const actorToken = extractBearerOrCookieToken(req);
     if (!actorToken) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required.');
     let actorTokenVersion: number;
@@ -378,8 +367,8 @@ usersRouter.delete(
           `SELECT key FROM system_settings WHERE key = 'institution_name' FOR UPDATE`,
         );
         if (!guard.rows[0]) throw new AppError(503, 'DELETION_GUARD_UNAVAILABLE', 'Account deletion is temporarily unavailable.');
-        const actor = await tx.query<{ id: string; status: string; token_version: number; password_hash: string; role_code: string; role_id: string }>(
-          `SELECT u.id, u.status, u.token_version, u.password_hash, r.code AS role_code, r.id AS role_id
+        const actor = await tx.query<{ id: string; status: string; token_version: number; role_code: string; role_id: string }>(
+          `SELECT u.id, u.status, u.token_version, r.code AS role_code, r.id AS role_id
            FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 FOR UPDATE OF u`,
           [req.authUser!.id],
         );
@@ -388,9 +377,6 @@ usersRouter.delete(
         if (actor.rows[0].token_version !== actorTokenVersion) {
           throw new AppError(401, 'SESSION_REVOKED', 'Session has been invalidated. Please log in again.');
         }
-        if (!(await verifyPassword(currentPassword, actor.rows[0].password_hash))) {
-          throw new AppError(401, 'PASSWORD_REVERIFICATION_FAILED', 'Current password is incorrect.');
-        }
         const actorPermissions = await tx.query<{ code: string }>(
           `SELECT p.code FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id WHERE rp.role_id = $1`,
           [actor.rows[0].role_id],
@@ -398,7 +384,7 @@ usersRouter.delete(
         const actorPermissionSet = new Set(actorPermissions.rows.map((permission) => permission.code));
         const isUniversityAdmin = actor.rows[0].role_code === ROLES.SUPER_ADMIN;
         if (!isUniversityAdmin && (actor.rows[0].role_code !== ROLES.DEPARTMENT_ADMIN
-          || !actorPermissionSet.has(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED))) {
+          || !actorPermissionSet.has(PERMISSIONS.USERS_DELETE_ASSIGNED))) {
           throw new AppError(403, 'FORBIDDEN', 'You are not authorised to delete user accounts.');
         }
         const actorScope = await tx.query<{ department_id: string }>(
@@ -545,7 +531,6 @@ usersRouter.delete(
             authorizedDepartmentIds,
             hadVolunteerProfile: Boolean(volunteerId),
             identityRedacted: Boolean(volunteerId),
-            reason,
           },
           req,
         });
@@ -566,7 +551,6 @@ usersRouter.delete(
           failureCategory: failureCode,
           initiatingRole: req.authUser!.role,
           initiatingAdminId: req.authUser!.id,
-          reason,
         },
         req,
       });
