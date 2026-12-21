@@ -21,7 +21,6 @@ interface TestResponse {
 
 function createInProcessClient(app: ReturnType<typeof createApp>) {
   const handler = serverless(app);
-  const loginPasswords = new Map<string, string>();
 
   async function send(
     method: string,
@@ -80,23 +79,9 @@ function createInProcessClient(app: ReturnType<typeof createApp>) {
 
   return {
     get: (path: string, token?: string) => send('GET', path, { token }),
-    post: async (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => {
-      const response = await send('POST', path, { body, token, headers });
-      if (path === '/api/v1/auth/login' && response.body?.data?.accessToken && typeof (body as { password?: unknown })?.password === 'string') {
-        loginPasswords.set(response.body.data.accessToken, (body as { password: string }).password);
-      }
-      return response;
-    },
+    post: (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => send('POST', path, { body, token, headers }),
     patch: (path: string, body?: unknown, token?: string) => send('PATCH', path, { body, token }),
-    delete: (path: string, token?: string, currentPassword?: string) => send('DELETE', path, {
-      token,
-      ...(path.startsWith('/api/v1/users/') ? {
-        body: {
-          reason: 'Disposable account governance regression test.',
-          currentPassword: currentPassword ?? loginPasswords.get(token ?? '') ?? 'test-only-password-123',
-        },
-      } : {}),
-    }),
+    delete: (path: string, token?: string) => send('DELETE', path, { token }),
     deleteWithoutBody: (path: string, token?: string) => send('DELETE', path, { token }),
     deleteWithBody: (path: string, body: unknown, token?: string) => send('DELETE', path, { token, body }),
   };
@@ -1605,7 +1590,11 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
   it('8b4. User management reports deletion success only after API resolution and reports failures', async () => {
     const usersPage = await readFile(path.resolve(process.cwd(), '../../apps/web/src/pages/UsersPage.tsx'), 'utf8');
-    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`, { reason: deleteReason.trim(), currentPassword: deletePassword })');
+    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`)');
+    expect(usersPage).not.toContain('deletePassword');
+    expect(usersPage).not.toContain('deleteReason');
+    expect(usersPage).not.toContain('Current password');
+    expect(usersPage).not.toContain('Mandatory deletion reason');
     const successState = usersPage.indexOf("setDeleteSuccess('Account permanently deleted.')");
     const catchBlock = usersPage.indexOf('} catch (err) {', deleteCall);
     const deleteError = usersPage.indexOf('setDeleteError(message)', catchBlock);

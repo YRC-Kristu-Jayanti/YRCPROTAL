@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { extractBearerOrCookieToken, requireAuth, requirePermission } from '../middleware/auth.js';
 import { recordAuditLog } from '../utils/audit.js';
-import { hashPassword, verifyAccessToken, verifyPassword } from '../utils/crypto.js';
+import { hashPassword, verifyAccessToken } from '../utils/crypto.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
 export const usersRouter = Router();
@@ -336,27 +336,6 @@ usersRouter.delete(
   '/:id',
   asyncHandler(async (req, res) => {
     const userId = z.string().uuid().parse(req.params.id);
-    const parsedReason = z.object({
-      reason: z.string().trim().min(10).max(1000),
-      currentPassword: z.string().min(1).max(128),
-    }).safeParse(req.body);
-    if (!parsedReason.success) {
-      const reasonIssue = parsedReason.error.issues.some((issue) => issue.path[0] === 'reason');
-      const failureCategory = reasonIssue ? 'DELETION_REASON_REQUIRED' : 'PASSWORD_REVERIFICATION_REQUIRED';
-      await recordAuditLog(req.db, {
-        actorUserId: req.authUser!.id,
-        action: 'USER_PERMANENT_DELETION_FAILED',
-        entityType: 'user',
-        entityId: userId,
-        metadata: { outcome: 'FAILED', failureCategory, initiatingRole: req.authUser!.role },
-        req,
-      });
-      if (!reasonIssue) {
-        throw new AppError(400, 'PASSWORD_REVERIFICATION_REQUIRED', 'Enter your current password to verify this deletion.');
-      }
-      throw new AppError(400, 'DELETION_REASON_REQUIRED', 'Enter a deletion reason of at least 10 characters.');
-    }
-    const { reason, currentPassword } = parsedReason.data;
     const actorToken = extractBearerOrCookieToken(req);
     if (!actorToken) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required.');
     let actorTokenVersion: number;
@@ -378,8 +357,8 @@ usersRouter.delete(
           `SELECT key FROM system_settings WHERE key = 'institution_name' FOR UPDATE`,
         );
         if (!guard.rows[0]) throw new AppError(503, 'DELETION_GUARD_UNAVAILABLE', 'Account deletion is temporarily unavailable.');
-        const actor = await tx.query<{ id: string; status: string; token_version: number; password_hash: string; role_code: string; role_id: string }>(
-          `SELECT u.id, u.status, u.token_version, u.password_hash, r.code AS role_code, r.id AS role_id
+        const actor = await tx.query<{ id: string; status: string; token_version: number; role_code: string; role_id: string }>(
+          `SELECT u.id, u.status, u.token_version, r.code AS role_code, r.id AS role_id
            FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 FOR UPDATE OF u`,
           [req.authUser!.id],
         );
@@ -387,9 +366,6 @@ usersRouter.delete(
         if (actor.rows[0].status !== 'ACTIVE') throw new AppError(403, 'ACCOUNT_INACTIVE', 'The initiating account is no longer active.');
         if (actor.rows[0].token_version !== actorTokenVersion) {
           throw new AppError(401, 'SESSION_REVOKED', 'Session has been invalidated. Please log in again.');
-        }
-        if (!(await verifyPassword(currentPassword, actor.rows[0].password_hash))) {
-          throw new AppError(401, 'PASSWORD_REVERIFICATION_FAILED', 'Current password is incorrect.');
         }
         const actorPermissions = await tx.query<{ code: string }>(
           `SELECT p.code FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id WHERE rp.role_id = $1`,
@@ -545,7 +521,6 @@ usersRouter.delete(
             authorizedDepartmentIds,
             hadVolunteerProfile: Boolean(volunteerId),
             identityRedacted: Boolean(volunteerId),
-            reason,
           },
           req,
         });
@@ -566,7 +541,6 @@ usersRouter.delete(
           failureCategory: failureCode,
           initiatingRole: req.authUser!.role,
           initiatingAdminId: req.authUser!.id,
-          reason,
         },
         req,
       });
