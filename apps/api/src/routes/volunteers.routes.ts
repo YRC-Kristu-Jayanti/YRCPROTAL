@@ -224,7 +224,7 @@ volunteersRouter.post(
       const applicationRes = await tx.query<{
         id: string; status: string; department_id: string; full_name: string;
         registration_number: string; course: string; batch_id: string; batch_semester_id: string;
-        email: string; mobile_number: string; gender: string | null; blood_group: string | null; blood_connect_contact_consent: boolean; password_hash: string;
+        email: string; mobile_number: string | null; gender: string | null; blood_group: string | null; blood_connect_contact_consent: boolean; password_hash: string | null;
       }>(
         `SELECT * FROM volunteer_applications WHERE id = $1 FOR UPDATE`,
         [applicationId],
@@ -234,6 +234,9 @@ volunteersRouter.post(
       assertDepartmentAccess(req.authUser!, application.department_id);
 
       if (input.action === 'reconsider') {
+        if (!application.password_hash || !application.mobile_number) {
+          throw new AppError(409, 'APPLICATION_CREDENTIAL_MISSING', 'This application no longer has credentials and cannot be reopened for account approval.');
+        }
         if (application.status !== 'REJECTED') {
           throw new AppError(409, 'APPLICATION_NOT_REJECTED', 'Only rejected applications can be reconsidered.');
         }
@@ -308,6 +311,9 @@ volunteersRouter.post(
           [input.reason, req.authUser!.id, applicationId],
         );
       } else {
+        if (!application.password_hash || !application.mobile_number) {
+          throw new AppError(409, 'APPLICATION_CREDENTIAL_MISSING', 'This application has no password credential and cannot be approved.');
+        }
         await lockRegistrationDetails(
           tx,
           application.registration_number,

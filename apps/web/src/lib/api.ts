@@ -136,5 +136,9 @@ export const api = {
       method: 'PATCH',
       body: body !== undefined ? JSON.stringify(body) : undefined,
     }),
-  delete: <T = unknown>(path: string) => apiRequest<T>(path, { method: 'DELETE' }),
+  delete: <T = unknown>(path: string, body?: unknown) =>
+    apiRequest<T>(path, {
+      method: 'DELETE',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    }),
 };

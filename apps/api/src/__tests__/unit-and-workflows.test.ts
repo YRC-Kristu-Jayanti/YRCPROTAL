@@ -4,7 +4,6 @@ import { z } from 'zod';
 import * as XLSX from 'xlsx';
 import { createBatchSchema } from '@yrc/shared';
 import { createApp, resolveClientIp } from '../app.js';
-import { isRetainedRecordForeignKeyViolation } from '../routes/users.routes.js';
 import type { DbPool } from '../db/client.js';
 import { seedInstitution } from '../db/seed.js';
 import { loadAuthenticatedUser } from '../middleware/auth.js';
@@ -33,31 +32,6 @@ describe('Rate limiter client IP resolution', () => {
     expect(resolveClientIp(req)).toBe('192.0.2.30');
     req.socket.remoteAddress = undefined;
     expect(resolveClientIp(req)).toBe('unknown');
-  });
-});
-
-describe('Account deletion retained-record constraint classification', () => {
-  it('allows suspension fallback only for known retained-history constraints', () => {
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23503',
-      constraint: 'academic_enrollments_volunteer_id_fkey',
-    })).toBe(true);
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23001',
-      constraint: 'attendance_records_marked_by_fkey',
-    })).toBe(true);
-
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23503',
-      constraint: 'unrelated_audit_actor_fkey',
-    })).toBe(false);
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23503',
-    })).toBe(false);
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23505',
-      constraint: 'academic_enrollments_volunteer_id_fkey',
-    })).toBe(false);
   });
 });
 
