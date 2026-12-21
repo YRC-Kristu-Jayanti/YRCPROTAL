@@ -17,7 +17,7 @@ import { hashPassword, verifyPassword } from '../utils/crypto.js';
 import { errorMiddleware } from '../utils/errors.js';
 import { lockRegistrationDetails } from '../utils/registration-lock.js';
 import { createTestPglitePool } from './pglite-adapter.js';
-import { LocalFilesystemStorageService, sha256Hex } from '../services/storage.service.js';
+import { LocalFilesystemStorageService, sha256Hex, validateNeonStorageEndpoint } from '../services/storage.service.js';
 import { signAccessToken } from '../utils/crypto.js';
 
 describe('Rate limiter client IP resolution', () => {
@@ -39,6 +39,19 @@ describe('Rate limiter client IP resolution', () => {
     expect(resolveClientIp(req)).toBe('192.0.2.30');
     req.socket.remoteAddress = undefined;
     expect(resolveClientIp(req)).toBe('unknown');
+  });
+});
+
+describe('Neon storage branch endpoint validation', () => {
+  it('accepts only an endpoint for the explicitly configured deployment branch', () => {
+    const stagingEndpoint = 'https://br-staging-123.storage.c-2.us-east-2.aws.neon.tech';
+    const productionEndpoint = 'https://br-production-456.storage.c-2.us-east-2.aws.neon.tech';
+    expect(validateNeonStorageEndpoint(stagingEndpoint, 'br-staging-123').hostname).toBe(new URL(stagingEndpoint).hostname);
+    expect(validateNeonStorageEndpoint(productionEndpoint, 'br-production-456').hostname).toBe(new URL(productionEndpoint).hostname);
+    expect(() => validateNeonStorageEndpoint(productionEndpoint, 'br-staging-123')).toThrow(/does not match/);
+    expect(() => validateNeonStorageEndpoint(stagingEndpoint, 'br-production-456')).toThrow(/does not match/);
+    expect(() => validateNeonStorageEndpoint('http://br-staging-123.storage.c-2.us-east-2.aws.neon.tech', 'br-staging-123')).toThrow(/HTTPS/);
+    expect(() => validateNeonStorageEndpoint(stagingEndpoint, '')).toThrow(/valid Neon branch ID/);
   });
 });
 
@@ -606,6 +619,29 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
     };
     const certificateOwner = await makeVolunteer(deptA, 'owner');
     const otherVolunteer = await makeVolunteer(deptB, 'other');
+    const crossDepartmentVolunteerEventRead = await request(app)
+      .get(`/api/v1/files/${eventFileId}`)
+      .set('Authorization', `Bearer ${otherVolunteer.token}`);
+    expect(crossDepartmentVolunteerEventRead.status).toBe(403);
+
+    const universityEvent = await db.query<{ id: string }>(
+      `INSERT INTO events (title, description, category_id, department_id, event_date, location, status, created_by)
+       VALUES ('University storage fixture', 'Disposable university-wide file access test', $1, NULL, NOW(), 'Test room', 'PUBLISHED', $2)
+       RETURNING id`,
+      [category.rows[0].id, superAdmin.rows[0].id],
+    );
+    const universityPdf = Buffer.from('%PDF-1.7\nUniversity wide fixture\n');
+    const universityUpload = await request(app)
+      .post(`/api/v1/events/${universityEvent.rows[0].id}/documentation`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .attach('file', universityPdf, { filename: 'university-report.pdf', contentType: 'application/pdf' });
+    expect(universityUpload.status).toBe(201);
+    const universityEventVolunteerRead = await request(app)
+      .get(`/api/v1/files/${universityUpload.body.data.id}`)
+      .set('Authorization', `Bearer ${otherVolunteer.token}`);
+    expect(universityEventVolunteerRead.status).toBe(200);
+    expect(universityEventVolunteerRead.body).toEqual(universityPdf);
+
     const certificateBytes = Buffer.from('%PDF-1.7\nCertificate fixture\n');
     const certificateKey = `certificates/${randomUUID()}`;
     const certificateChecksum = sha256Hex(certificateBytes);

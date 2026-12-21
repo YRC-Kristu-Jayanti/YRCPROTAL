@@ -32,6 +32,26 @@ export class StorageUnavailableError extends Error {
   }
 }
 
+export function validateNeonStorageEndpoint(endpointValue: string, expectedBranchId: string): URL {
+  if (!/^br-[a-z0-9-]+$/i.test(expectedBranchId)) {
+    throw new Error('NEON_EXPECTED_BRANCH_ID must be a valid Neon branch ID.');
+  }
+  let endpoint: URL;
+  try {
+    endpoint = new URL(endpointValue);
+  } catch {
+    throw new Error('Neon Object Storage endpoint must be a valid HTTPS URL.');
+  }
+  if (endpoint.protocol !== 'https:') {
+    throw new Error('Neon Object Storage endpoint must use HTTPS.');
+  }
+  if (!endpoint.hostname.startsWith(`${expectedBranchId}.storage.`)
+    || !endpoint.hostname.endsWith('.aws.neon.tech')) {
+    throw new Error('Neon Object Storage endpoint does not match NEON_EXPECTED_BRANCH_ID.');
+  }
+  return endpoint;
+}
+
 function assertSafeKey(key: string): string {
   if (!/^(?:events|certificates)\/[0-9a-f-]{36}$/i.test(key)) {
     throw new Error('Invalid storage object key.');
@@ -153,6 +173,16 @@ export class NeonObjectStorageService implements StorageService {
 export function createStorageService(): StorageService {
   if (env.storageProvider === 'local') return new LocalFilesystemStorageService(env.uploadDir);
   if (env.storageProvider !== 'neon') throw new Error('STORAGE_PROVIDER must be local or neon.');
+  const anyStorageConfiguration = Boolean(
+    env.storageBucket || env.storageExpectedBranchId || env.storageEndpoint
+    || env.storageRegion || env.storageAccessKeyId || env.storageSecretAccessKey,
+  );
+  if (anyStorageConfiguration && (!env.storageExpectedBranchId || !env.storageEndpoint)) {
+    throw new Error('NEON_EXPECTED_BRANCH_ID and AWS_ENDPOINT_URL_S3 are both required for Neon storage.');
+  }
+  const endpoint = env.storageEndpoint && env.storageExpectedBranchId
+    ? validateNeonStorageEndpoint(env.storageEndpoint, env.storageExpectedBranchId)
+    : undefined;
   const required = [env.storageBucket, env.storageEndpoint, env.storageRegion, env.storageAccessKeyId, env.storageSecretAccessKey];
   if (required.some((value) => !value)) {
     return {
@@ -163,17 +193,8 @@ export function createStorageService(): StorageService {
       getLegacy: (storagePath) => new LocalFilesystemStorageService(env.uploadDir).getLegacy(storagePath),
     };
   }
-  let endpoint: URL;
-  try {
-    endpoint = new URL(env.storageEndpoint);
-  } catch {
-    throw new Error('Neon Object Storage endpoint must be a valid HTTPS URL.');
-  }
-  if (endpoint.protocol !== 'https:' || !endpoint.hostname.includes('.storage.') || !endpoint.hostname.endsWith('.aws.neon.tech')) {
-    throw new Error('Neon Object Storage endpoint must be a supported HTTPS Neon S3 endpoint.');
-  }
   return new NeonObjectStorageService(env.storageBucket, {
-    endpoint: endpoint.href,
+    endpoint: endpoint!.href,
     region: env.storageRegion,
     accessKeyId: env.storageAccessKeyId,
     secretAccessKey: env.storageSecretAccessKey,

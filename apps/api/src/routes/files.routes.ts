@@ -30,7 +30,9 @@ filesRouter.get('/:id', asyncHandler(async (req, res) => {
     );
     const event = eventResult.rows[0];
     if (!event) throw new AppError(404, 'FILE_NOT_FOUND', 'File not found.');
-    if (user.role !== ROLES.SUPER_ADMIN && user.role !== ROLES.VOLUNTEER && event.department_id !== null) {
+    // University-wide events remain available to authenticated users. Department
+    // events require the same department-scope match for volunteers and staff.
+    if (user.role !== ROLES.SUPER_ADMIN && event.department_id !== null) {
       const eventDepartments = await req.db.query<{ department_id: string }>(
         'SELECT department_id FROM event_departments WHERE event_id = $1', [file.entity_id],
       );

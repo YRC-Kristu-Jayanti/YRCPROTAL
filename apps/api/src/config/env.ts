@@ -48,8 +48,9 @@ export const env = {
   maxUploadMb: Number(process.env.MAX_UPLOAD_MB ?? 5),
   storageProvider: process.env.STORAGE_PROVIDER ?? (process.env.NETLIFY || isProd ? 'neon' : 'local'),
   storageBucket: process.env.NEON_STORAGE_BUCKET ?? '',
+  storageExpectedBranchId: process.env.NEON_EXPECTED_BRANCH_ID ?? '',
   storageEndpoint: process.env.AWS_ENDPOINT_URL_S3 ?? '',
-  storageRegion: process.env.AWS_REGION ?? '',
-  storageAccessKeyId: process.env.AWS_ACCESS_KEY_ID ?? '',
-  storageSecretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? '',
+  storageRegion: process.env.NEON_STORAGE_REGION ?? '',
+  storageAccessKeyId: process.env.NEON_STORAGE_ACCESS_KEY_ID ?? '',
+  storageSecretAccessKey: process.env.NEON_STORAGE_SECRET_ACCESS_KEY ?? '',
 };
