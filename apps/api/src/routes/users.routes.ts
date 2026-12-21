@@ -1,14 +1,14 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
-import { extractBearerOrCookieToken, requireAuth, requirePermission } from '../middleware/auth.js';
+import { extractBearerOrCookieToken, requireAnyPermission, requireAuth, requirePermission } from '../middleware/auth.js';
 import { recordAuditLog } from '../utils/audit.js';
 import { hashPassword, verifyAccessToken } from '../utils/crypto.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
 export const usersRouter = Router();
 
-usersRouter.use(requireAuth, requirePermission(PERMISSIONS.USERS_MANAGE));
+usersRouter.use(requireAuth);
 
 function hasPermission(req: Request, permission: string): boolean {
   return req.authUser?.permissions.includes(permission) ?? false;
@@ -16,14 +16,17 @@ function hasPermission(req: Request, permission: string): boolean {
 
 function assertCanReviewUsers(req: Request): void {
   const user = req.authUser!;
+  if (user.role === ROLES.DEPARTMENT_ADMIN) {
+    if (hasPermission(req, PERMISSIONS.USERS_DELETE_ASSIGNED)) return;
+    throw new AppError(403, 'FORBIDDEN', 'You are not authorised to manage user accounts.');
+  }
   if (hasPermission(req, PERMISSIONS.USERS_MANAGE)) return;
-  if (user.role === ROLES.DEPARTMENT_ADMIN && hasPermission(req, PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED)) return;
   throw new AppError(403, 'FORBIDDEN', 'You are not authorised to manage user accounts.');
 }
 
 function scopedUserPredicate(req: Request, userAlias: string, params: unknown[]): string | undefined {
   const user = req.authUser!;
-  if (hasPermission(req, PERMISSIONS.USERS_MANAGE)) return undefined;
+  if (user.role !== ROLES.DEPARTMENT_ADMIN && hasPermission(req, PERMISSIONS.USERS_MANAGE)) return undefined;
   assertCanReviewUsers(req);
   params.push(user.departmentIds);
   const index = params.length;
@@ -49,6 +52,7 @@ function scopedUserPredicate(req: Request, userAlias: string, params: unknown[])
 
 usersRouter.get(
   '/',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     const search = (req.query.search as string | undefined)?.trim() ?? '';
     const roleFilter = (req.query.role as string | undefined)?.trim() ?? '';
@@ -69,6 +73,8 @@ usersRouter.get(
       where.push(`u.status = $${params.length}`);
     }
 
+    const scopedUserSql = scopedUserPredicate(req, 'u', params);
+    if (scopedUserSql) where.push(scopedUserSql);
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = await req.db.query(
       `SELECT u.id, u.email, u.full_name, u.status, u.last_login_at, u.created_at,
@@ -96,6 +102,7 @@ usersRouter.get(
 
 usersRouter.post(
   '/',
+  requirePermission(PERMISSIONS.USERS_MANAGE),
   asyncHandler(async (req, res) => {
     const input = z
       .object({
@@ -153,6 +160,7 @@ usersRouter.post(
 
 usersRouter.patch(
   '/:id',
+  requirePermission(PERMISSIONS.USERS_MANAGE),
   asyncHandler(async (req, res) => {
     const userId = z.string().uuid().parse(req.params.id);
     const input = z
@@ -266,6 +274,7 @@ usersRouter.patch(
 
 usersRouter.get(
   '/:id/deletion-impact',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     assertCanReviewUsers(req);
     const userId = z.string().uuid().parse(req.params.id);
@@ -334,6 +343,7 @@ usersRouter.get(
 
 usersRouter.delete(
   '/:id',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     const userId = z.string().uuid().parse(req.params.id);
     const actorToken = extractBearerOrCookieToken(req);
@@ -374,7 +384,7 @@ usersRouter.delete(
         const actorPermissionSet = new Set(actorPermissions.rows.map((permission) => permission.code));
         const isUniversityAdmin = actor.rows[0].role_code === ROLES.SUPER_ADMIN;
         if (!isUniversityAdmin && (actor.rows[0].role_code !== ROLES.DEPARTMENT_ADMIN
-          || !actorPermissionSet.has(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED))) {
+          || !actorPermissionSet.has(PERMISSIONS.USERS_DELETE_ASSIGNED))) {
           throw new AppError(403, 'FORBIDDEN', 'You are not authorised to delete user accounts.');
         }
         const actorScope = await tx.query<{ department_id: string }>(

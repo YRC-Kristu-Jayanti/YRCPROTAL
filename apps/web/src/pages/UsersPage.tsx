@@ -16,9 +16,10 @@ import { PERMISSIONS, ROLES } from '@yrc/shared';
 
 export function UsersPage() {
   const { user: currentUser, hasPermission } = useAuth();
-  const canManageAllUsers = hasPermission(PERMISSIONS.USERS_MANAGE);
+  const canManageAllUsers = currentUser?.role !== ROLES.DEPARTMENT_ADMIN
+    && hasPermission(PERMISSIONS.USERS_MANAGE);
   const canReviewScopedUsers = currentUser?.role === ROLES.DEPARTMENT_ADMIN
-    && hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED);
+    && hasPermission(PERMISSIONS.USERS_DELETE_ASSIGNED);
   const [users, setUsers] = useState<any[]>([]);
   const [departments, setDepartments] = useState<any[]>([]);
   const [createOpen, setCreateOpen] = useState(false);

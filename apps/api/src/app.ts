@@ -171,8 +171,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
     try {
       await req.db.query('SELECT 1');
       // Keep this in sync with the latest schema required by the application.
-      // Migration 018 adds the coordinator account link used by contact management and account deletion.
-      const requiredMigration = '018_link_contacts_to_coordinator_accounts.sql';
+      // Migration 021 adds the scoped account-deletion permission.
+      const requiredMigration = '021_scoped_account_deletion_permission.sql';
       const migration = await req.db.query<{ filename: string }>(
         `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
         [requiredMigration],
