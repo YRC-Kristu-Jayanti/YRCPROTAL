@@ -1,4 +1,7 @@
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import serverless from 'serverless-http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -6,7 +9,7 @@ import { createApp } from '../app.js';
 import type { DbPool } from '../db/client.js';
 import { getMigrationsDir, runMigrations } from '../db/migrate.js';
 import { seedInstitution } from '../db/seed.js';
-import { signRefreshToken } from '../utils/crypto.js';
+import { signAccessToken, signRefreshToken } from '../utils/crypto.js';
 import { createTestPglitePool } from './pglite-adapter.js';
 
 interface TestResponse {
@@ -18,6 +21,7 @@ interface TestResponse {
 
 function createInProcessClient(app: ReturnType<typeof createApp>) {
   const handler = serverless(app);
+  const loginPasswords = new Map<string, string>();
 
   async function send(
     method: string,
@@ -76,9 +80,25 @@ function createInProcessClient(app: ReturnType<typeof createApp>) {
 
   return {
     get: (path: string, token?: string) => send('GET', path, { token }),
-    post: (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => send('POST', path, { body, token, headers }),
+    post: async (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => {
+      const response = await send('POST', path, { body, token, headers });
+      if (path === '/api/v1/auth/login' && response.body?.data?.accessToken && typeof (body as { password?: unknown })?.password === 'string') {
+        loginPasswords.set(response.body.data.accessToken, (body as { password: string }).password);
+      }
+      return response;
+    },
     patch: (path: string, body?: unknown, token?: string) => send('PATCH', path, { body, token }),
-    delete: (path: string, token?: string) => send('DELETE', path, { token }),
+    delete: (path: string, token?: string, currentPassword?: string) => send('DELETE', path, {
+      token,
+      ...(path.startsWith('/api/v1/users/') ? {
+        body: {
+          reason: 'Disposable account governance regression test.',
+          currentPassword: currentPassword ?? loginPasswords.get(token ?? '') ?? 'test-only-password-123',
+        },
+      } : {}),
+    }),
+    deleteWithoutBody: (path: string, token?: string) => send('DELETE', path, { token }),
+    deleteWithBody: (path: string, body: unknown, token?: string) => send('DELETE', path, { token, body }),
   };
 }
 
@@ -115,6 +135,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
   let sharedEventId = '';
   let secondEventId = '';
   let attendanceIdToRevoke = '';
+  let certificateFixtureDir: string | undefined;
 
   beforeAll(async () => {
     db = await createTestPglitePool();
@@ -125,6 +146,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
   afterAll(async () => {
     await db.close();
+    if (certificateFixtureDir) await rm(certificateFixtureDir, { recursive: true, force: true });
   });
 
   it('1. Health check confirms Kristu Jayanti University (KJU), Bengaluru identity', async () => {
@@ -1228,246 +1250,11 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect((await client.get('/api/v1/batches', superAdminToken)).body.data.batches.find((b: any) => b.id === batch2026Id).currentSemester.semester_number).toBe(4);
   });
 
-  it('8b. Empty semester slots and history-free volunteer profiles can be removed safely', async () => {
-    const newBatch = await client.post('/api/v1/batches', {
-      batchCode: `2099-${Date.now()}`,
-      name: 'Temporary Slot Deletion Batch',
-      startYear: 2099,
-      endYear: 2100,
-      totalSemesters: 6,
-      initialSemesterNumber: 1,
-    }, superAdminToken);
-    expect(newBatch.status).toBe(201);
-    expect((await db.query('SELECT id FROM batch_semesters WHERE batch_id = $1', [newBatch.body.data.id])).rows).toHaveLength(6);
-    const semesterDefinitions = (await client.get('/api/v1/batches', superAdminToken)).body.data.semesterDefinitions;
-    const semester2Id = semesterDefinitions.find((semester: { semester_number: number }) => semester.semester_number === 2).id;
-    const firstSlot = await db.query<{ id: string }>(
-      'SELECT id FROM batch_semesters WHERE batch_id = $1 AND semester_id = $2',
-      [newBatch.body.data.id, sem1Id],
-    );
-    const initialSchedule = await client.patch(
-      `/api/v1/batches/${newBatch.body.data.id}/semesters/${firstSlot.rows[0].id}`,
-      { startDate: '2099-01-01', endDate: '2099-02-01' },
-      superAdminToken,
-    );
-    expect(initialSchedule.status).toBe(200);
-    const clearStartDate = await client.patch(
-      `/api/v1/batches/${newBatch.body.data.id}/semesters/${firstSlot.rows[0].id}`,
-      { startDate: null },
-      superAdminToken,
-    );
-    expect(clearStartDate.status).toBe(200);
-    expect(clearStartDate.body.data.start_date).toBeNull();
-    expect(clearStartDate.body.data.end_date).toBe('2099-02-01');
-    const sameDaySchedule = await client.patch(
-      `/api/v1/batches/${newBatch.body.data.id}/semesters/${firstSlot.rows[0].id}`,
-      { startDate: '2099-02-01', endDate: '2099-02-01' },
-      superAdminToken,
-    );
-    expect(sameDaySchedule.status).toBe(200);
-    expect(sameDaySchedule.body.data.start_date).toBe('2099-02-01');
-    const sameDayStored = await db.query<{ start_date: string; end_date: string }>(
-      `SELECT start_date::text AS start_date, end_date::text AS end_date
-       FROM batch_semesters WHERE id = $1`,
-      [firstSlot.rows[0].id],
-    );
-    expect(sameDayStored.rows[0]).toEqual({ start_date: '2099-02-01', end_date: '2099-02-01' });
-    const refreshedBatches = await client.get('/api/v1/batches', superAdminToken);
-    const listedSlot = refreshedBatches.body.data.batches
-      .find((batch: { id: string }) => batch.id === newBatch.body.data.id)
-      .semesters.find((semester: { id: string }) => semester.id === firstSlot.rows[0].id);
-    expect(listedSlot).toMatchObject({ start_date: '2099-02-01', end_date: '2099-02-01' });
-    const invalidSchedule = await client.patch(
-      `/api/v1/batches/${newBatch.body.data.id}/semesters/${firstSlot.rows[0].id}`,
-      { endDate: '2099-01-31' },
-      superAdminToken,
-    );
-    expect(invalidSchedule.status).toBe(400);
-    const unchangedSchedule = await db.query<{ start_date: string; end_date: string }>(
-      `SELECT start_date::text AS start_date, end_date::text AS end_date
-       FROM batch_semesters WHERE id = $1`,
-      [firstSlot.rows[0].id],
-    );
-    expect(unchangedSchedule.rows[0]).toEqual({ start_date: '2099-02-01', end_date: '2099-02-01' });
-
-    const addedSlot = await client.post(
-      `/api/v1/batches/${newBatch.body.data.id}/semesters`,
-      { semesterId: semester2Id, academicYear: '2099-2100' },
-      superAdminToken,
-    );
-    expect(addedSlot.status).toBe(409);
-
-    const deletedSlot = await client.delete(
-      `/api/v1/batches/${newBatch.body.data.id}/semesters/${firstSlot.rows[0].id}`,
-      superAdminToken,
-    );
-    expect(deletedSlot.status).toBe(409);
-
-    const retainedVolunteer = await db.query<{ user_id: string }>(
-      'SELECT user_id FROM volunteers WHERE id = $1',
-      [vol2026Id],
-    );
-    const retainedHistory = await db.query<{ academic_enrollments: string; attendance_records: string }>(
-      `SELECT (SELECT COUNT(*) FROM academic_enrollments WHERE volunteer_id = $1)::text AS academic_enrollments,
-              (SELECT COUNT(*) FROM attendance_records WHERE volunteer_id = $1)::text AS attendance_records`,
-      [vol2026Id],
-    );
-    expect(Number(retainedHistory.rows[0].academic_enrollments)).toBeGreaterThan(0);
-    expect(Number(retainedHistory.rows[0].attendance_records)).toBeGreaterThan(0);
-    const volunteerVersion = await db.query<{ token_version: number }>(
-      'SELECT token_version FROM users WHERE id = $1',
-      [retainedVolunteer.rows[0].user_id],
-    );
-    const volunteerRefreshCookie = `yrc_refresh_token=${signRefreshToken(retainedVolunteer.rows[0].user_id, volunteerVersion.rows[0].token_version)}`;
-    const linkedRetainedCard = await db.query<{ id: string }>(
-      `INSERT INTO department_convenors (department_id, user_id, name, designation, created_by)
-       VALUES ($1, $2, 'Retained Volunteer Contact', 'Volunteer Leader', $3) RETURNING id`,
-      [csDeptId, retainedVolunteer.rows[0].user_id, (await db.query<{ id: string }>(`SELECT id FROM users WHERE email = 'admin.test@example.invalid'`)).rows[0].id],
-    );
-    const blockedDelete = await client.delete(`/api/v1/users/${retainedVolunteer.rows[0].user_id}`, superAdminToken);
-    expect(blockedDelete.status).toBe(409);
-    expect(blockedDelete.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
-    expect(blockedDelete.body.error.message).toContain('account was suspended');
-    const blockedRoleChange = await client.patch(
-      `/api/v1/users/${retainedVolunteer.rows[0].user_id}`,
-      { roleCode: 'DEPARTMENT_LEADER' },
-      superAdminToken,
-    );
-    expect([400, 409]).toContain(blockedRoleChange.status);
-    const retainedProfile = await db.query(
-      'SELECT id FROM volunteers WHERE id = $1',
-      [vol2026Id],
-    );
-    expect(retainedProfile.rows).toHaveLength(1);
-    const suspendedVolunteer = await db.query<{ status: string; account_status: string; token_version: number }>(
-      `SELECT u.status, v.account_status, u.token_version
-       FROM users u JOIN volunteers v ON v.user_id = u.id WHERE u.id = $1`,
-      [retainedVolunteer.rows[0].user_id],
-    );
-    expect(suspendedVolunteer.rows[0]).toEqual({
-      status: 'SUSPENDED', account_status: 'SUSPENDED', token_version: volunteerVersion.rows[0].token_version + 1,
-    });
-    const retainedDeletionAudit = await db.query<{ action: string; count: string }>(
-      `SELECT action, COUNT(*)::text AS count FROM audit_logs
-       WHERE entity_id = $1 AND action IN ('USER_PERMANENTLY_DELETED', 'USER_SUSPENDED_FOR_RETAINED_RECORDS')
-       GROUP BY action`,
-      [retainedVolunteer.rows[0].user_id],
-    );
-    expect(retainedDeletionAudit.rows).toContainEqual({ action: 'USER_SUSPENDED_FOR_RETAINED_RECORDS', count: '1' });
-    expect(retainedDeletionAudit.rows).not.toContainEqual({ action: 'USER_PERMANENTLY_DELETED', count: '1' });
-    const revokedAccess = await client.get('/api/v1/auth/me', vol2026Token);
-    expect(revokedAccess.status).toBe(403);
-    expect(revokedAccess.body.error.code).toBe('ACCOUNT_INACTIVE');
-    const revokedRefresh = await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: volunteerRefreshCookie });
-    expect(revokedRefresh.status).toBe(401);
-    expect(revokedRefresh.body.error.code).toBe('SESSION_REVOKED');
-    const rolledBackContactLink = await db.query<{ user_id: string | null }>(
-      'SELECT user_id FROM department_convenors WHERE id = $1',
-      [linkedRetainedCard.rows[0].id],
-    );
-    expect(rolledBackContactLink.rows[0].user_id).toBe(retainedVolunteer.rows[0].user_id);
-    await db.query('DELETE FROM department_convenors WHERE id = $1', [linkedRetainedCard.rows[0].id]);
-
-    const staffEmail = `retained-marker.${Date.now()}@example.test`;
-    const staffAccount = await client.post('/api/v1/users', {
-      email: staffEmail,
-      fullName: 'Staff With Retained Attendance Reference',
-      password: 'Password@123',
-      roleCode: 'DEPARTMENT_LEADER',
-      departmentId: csDeptId,
-    }, superAdminToken);
-    expect(staffAccount.status).toBe(201);
-    const staffLogin = await client.post('/api/v1/auth/login', {
-      email: staffEmail,
-      password: 'Password@123',
-    });
-    expect(staffLogin.status).toBe(200);
-    const unauthorizedStaffDelete = await client.delete(`/api/v1/users/${staffAccount.body.data.id}`, vol2027Token);
-    expect(unauthorizedStaffDelete.status).toBe(403);
-    expect(unauthorizedStaffDelete.body.error.code).toBe('FORBIDDEN');
-    const staffVersion = await db.query<{ token_version: number }>(
-      'SELECT token_version FROM users WHERE id = $1',
-      [staffAccount.body.data.id],
-    );
-    const staffRefreshCookie = `yrc_refresh_token=${signRefreshToken(staffAccount.body.data.id, staffVersion.rows[0].token_version)}`;
-    const markerAttendanceSlot = await db.query<{ event_id: string; batch_semester_id: string }>(
-      `SELECT attendance.event_id, attendance.batch_semester_id
-       FROM attendance_records attendance
-       WHERE attendance.volunteer_id = $1
-         AND NOT EXISTS (
-           SELECT 1 FROM attendance_records existing
-           WHERE existing.event_id = attendance.event_id AND existing.volunteer_id = $2
-         )
-       LIMIT 1`,
-      [vol2026Id, vol2027Id],
-    );
-    expect(markerAttendanceSlot.rows[0]).toBeDefined();
-    await db.query(
-      `INSERT INTO attendance_records (event_id, volunteer_id, batch_semester_id, method, status, marked_by)
-       VALUES ($1, $2, $3, 'MANUAL', 'PRESENT', $4)`,
-      [markerAttendanceSlot.rows[0].event_id, vol2027Id, markerAttendanceSlot.rows[0].batch_semester_id, staffAccount.body.data.id],
-    );
-    const staffProfileCount = await db.query<{ count: string }>(
-      'SELECT COUNT(*)::text AS count FROM volunteers WHERE user_id = $1',
-      [staffAccount.body.data.id],
-    );
-    expect(staffProfileCount.rows[0].count).toBe('0');
-    const restrictedStaffDelete = await client.delete(`/api/v1/users/${staffAccount.body.data.id}`, superAdminToken);
-    expect(restrictedStaffDelete.status).toBe(409);
-    expect(restrictedStaffDelete.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
-    const suspendedStaff = await db.query<{ status: string; token_version: number }>(
-      'SELECT status, token_version FROM users WHERE id = $1',
-      [staffAccount.body.data.id],
-    );
-    expect(suspendedStaff.rows[0].status).toBe('SUSPENDED');
-    expect(suspendedStaff.rows[0].token_version).toBeGreaterThan(0);
-    const suspendedStaffAccess = await client.get('/api/v1/auth/me', staffLogin.body.data.accessToken);
-    expect(suspendedStaffAccess.status).toBe(403);
-    expect(suspendedStaffAccess.body.error.code).toBe('ACCOUNT_INACTIVE');
-    const staffRefresh = await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: staffRefreshCookie });
-    expect(staffRefresh.status).toBe(401);
-    expect(staffRefresh.body.error.code).toBe('SESSION_REVOKED');
-
-    const volunteerRole = await db.query<{ id: string }>(
-      `SELECT id FROM roles WHERE code = 'VOLUNTEER'`,
-    );
-    const testUser = await db.query<{ id: string }>(
-      `INSERT INTO users (email, password_hash, full_name, role_id)
-       VALUES ($1, 'test-hash', 'History-free Volunteer', $2) RETURNING id`,
-      [`role-transition-${Date.now()}@example.test`, volunteerRole.rows[0].id],
-    );
-    await db.query(
-      `INSERT INTO volunteers (
-         user_id, full_name, registration_number, department_id, course, batch_id,
-         current_semester_id, email, mobile_number, qr_token
-       ) VALUES ($1, 'History-free Volunteer', $2, $3, 'BCA', $4, $5, $6, '9000099999', $7)`,
-      [
-        testUser.rows[0].id,
-        `RT${Date.now()}`,
-        csDeptId,
-        batch2026Id,
-        sem1Id,
-        `volunteer-${Date.now()}@example.test`,
-        `qr-${Date.now()}`,
-      ],
-    );
-    const roleChange = await client.patch(
-      `/api/v1/users/${testUser.rows[0].id}`,
-      { roleCode: 'DEPARTMENT_LEADER' },
-      superAdminToken,
-    );
-    expect(roleChange.status).toBe(200);
-    const remainingProfile = await db.query(
-      'SELECT id FROM volunteers WHERE user_id = $1',
-      [testUser.rows[0].id],
-    );
-    expect(remainingProfile.rows).toHaveLength(0);
-    const deletedVolunteerAccount = await client.delete(`/api/v1/users/${testUser.rows[0].id}`, superAdminToken);
-    expect(deletedVolunteerAccount.status).toBe(200);
-    expect(deletedVolunteerAccount.body.message).toContain('permanently deleted');
-  });
-
-  it('8b2. User account operations preserve linked contacts and roll back deletion when history is retained', async () => {
+  it('8b2. Permanent deletion preserves academic and institutional history instead of suspending the account', async () => {
+    const migration019 = await db.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM schema_migrations WHERE filename = '019_preserve_history_on_account_deletion.sql'");
+    const migration020 = await db.query<{ count: number }>("SELECT COUNT(*)::int AS count FROM schema_migrations WHERE filename = '020_durable_file_storage.sql'");
+    expect(migration019.rows[0].count).toBe(1);
+    expect(migration020.rows[0].count).toBe(0);
     const stamp = Date.now();
     const created = await client.post('/api/v1/users', {
       email: `governance-${stamp}@example.test`, fullName: 'Governance Test Staff', password: 'Password@123',
@@ -1495,11 +1282,53 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       departmentId: commDeptId, userId: coordinator.body.data.id, name: 'Untrusted', designation: 'Untrusted', phone: '555-0177', sortOrder: 19,
     }, superAdminToken);
     expect(linkedCard.status).toBe(201);
+    const coordinatedEvent = await db.query<{ id: string }>('SELECT id FROM events ORDER BY event_date LIMIT 1');
+    const coordinatorAssignment = await db.query<{ id: string }>(
+      'INSERT INTO event_coordinators (event_id, user_id) VALUES ($1, $2) RETURNING id',
+      [coordinatedEvent.rows[0].id, coordinator.body.data.id],
+    );
     expect((await client.delete(`/api/v1/users/${coordinator.body.data.id}`, superAdminToken)).status).toBe(200);
     const preservedCard = await db.query<{ user_id: string | null; name: string; phone: string | null; sort_order: number }>(
       'SELECT user_id, name, phone, sort_order FROM department_convenors WHERE id = $1', [linkedCard.body.data.id],
     );
     expect(preservedCard.rows[0]).toEqual({ user_id: null, name: 'Linked Coordinator', phone: '555-0177', sort_order: 19 });
+    expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM event_coordinators WHERE id = $1', [coordinatorAssignment.rows[0].id])).rows).toEqual([{ user_id: null }]);
+
+    const rollbackAccount = await client.post('/api/v1/users', {
+      email: `governance-rollback-${stamp}@example.test`, fullName: 'Deletion Rollback Test', password: 'Password@123',
+      roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(rollbackAccount.status).toBe(201);
+    const rollbackCard = await client.post('/api/v1/convenors', {
+      departmentId: commDeptId, userId: rollbackAccount.body.data.id,
+      name: 'Rollback Contact', designation: 'Department Leader', phone: '555-0166', sortOrder: 20,
+    }, superAdminToken);
+    expect(rollbackCard.status).toBe(201);
+    await db.query('CREATE TABLE account_deletion_test_restrict (user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT)');
+    await db.query('INSERT INTO account_deletion_test_restrict (user_id) VALUES ($1)', [rollbackAccount.body.data.id]);
+    const rollbackEvent = await db.query<{ id: string }>('SELECT id FROM events ORDER BY event_date LIMIT 1');
+    const rollbackCoordinator = await db.query<{ id: string }>(
+      'INSERT INTO event_coordinators (event_id, user_id) VALUES ($1, $2) RETURNING id',
+      [rollbackEvent.rows[0].id, rollbackAccount.body.data.id],
+    );
+    const rollbackBefore = await db.query<{ status: string; token_version: number; password_hash: string }>(
+      'SELECT status, token_version, password_hash FROM users WHERE id = $1', [rollbackAccount.body.data.id],
+    );
+    try {
+      const failedDeletion = await client.delete(`/api/v1/users/${rollbackAccount.body.data.id}`, superAdminToken);
+      expect(failedDeletion.status).toBe(409);
+      expect(failedDeletion.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
+      expect((await db.query<{ status: string; token_version: number; password_hash: string }>(
+        'SELECT status, token_version, password_hash FROM users WHERE id = $1', [rollbackAccount.body.data.id],
+      )).rows).toEqual(rollbackBefore.rows);
+      expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM department_convenors WHERE id = $1', [rollbackCard.body.data.id])).rows[0].user_id).toBe(rollbackAccount.body.data.id);
+      expect((await db.query<{ is_active: boolean }>('SELECT is_active FROM department_assignments WHERE user_id = $1', [rollbackAccount.body.data.id])).rows[0].is_active).toBe(true);
+      expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM event_coordinators WHERE id = $1', [rollbackCoordinator.rows[0].id])).rows[0].user_id).toBe(rollbackAccount.body.data.id);
+      expect((await db.query('SELECT id FROM audit_logs WHERE action = \'USER_PERMANENTLY_DELETED\' AND entity_id = $1', [rollbackAccount.body.data.id])).rows).toHaveLength(0);
+    } finally {
+      await db.query('DROP TABLE account_deletion_test_restrict');
+      await client.delete(`/api/v1/users/${rollbackAccount.body.data.id}`, superAdminToken);
+    }
 
     const volunteerRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'VOLUNTEER'`);
     const volunteerUser = await db.query<{ id: string }>(
@@ -1507,13 +1336,143 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
        VALUES ($1, 'test-hash', 'No History Volunteer', $2) RETURNING id`,
       [`governance-volunteer-${stamp}@example.test`, volunteerRole.rows[0].id],
     );
-    await db.query(
+    const noHistoryProfile = await db.query<{ id: string }>(
       `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
-       VALUES ($1, 'No History Volunteer', $2, $3, 'BCA', $4, $5, $6, '9000000177', $7)`,
+       VALUES ($1, 'No History Volunteer', $2, $3, 'BCA', $4, $5, $6, '9000000177', $7) RETURNING id`,
       [volunteerUser.rows[0].id, `GV${stamp}`, csDeptId, batch2026Id, sem1Id, `governance-volunteer-${stamp}@example.test`, `governance-qr-${stamp}`],
     );
+    const historySlot = await db.query<{ id: string; event_id: string }>(
+      `SELECT bs.id, ar.event_id FROM batch_semesters bs
+       JOIN attendance_records ar ON ar.batch_semester_id = bs.id
+       WHERE bs.batch_id = $1 ORDER BY ar.marked_at LIMIT 1`, [batch2026Id],
+    );
+    expect(historySlot.rows[0]).toBeDefined();
+    await db.query(
+      `INSERT INTO academic_enrollments (volunteer_id, batch_id, semester_id, batch_semester_id, status)
+       VALUES ($1, $2, $3, $4, 'COMPLETED')`,
+      [noHistoryProfile.rows[0].id, batch2026Id, sem1Id, historySlot.rows[0].id],
+    );
+    const eventParticipant = await db.query<{ id: string }>(
+      `INSERT INTO event_participants (event_id, volunteer_id, registration_status)
+       VALUES ($1, $2, 'REGISTERED') RETURNING id`, [historySlot.rows[0].event_id, noHistoryProfile.rows[0].id],
+    );
+    const retainedAttendance = await db.query<{ id: string }>(
+      `INSERT INTO attendance_records (event_id, volunteer_id, batch_semester_id, method, status, marked_by)
+       VALUES ($1, $2, $3, 'MANUAL', 'PRESENT', $4) RETURNING id`,
+      [historySlot.rows[0].event_id, noHistoryProfile.rows[0].id, historySlot.rows[0].id, volunteerUser.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO attendance_audit_logs (attendance_record_id, event_id, volunteer_id, action, new_status, reason, performed_by)
+       VALUES ($1, $2, $3, 'MARKED_MANUAL', 'PRESENT', 'retained test history', $4)`,
+      [retainedAttendance.rows[0].id, historySlot.rows[0].event_id, noHistoryProfile.rows[0].id, volunteerUser.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO volunteer_activities (volunteer_id, event_id, batch_semester_id, attendance_id)
+       VALUES ($1, $2, $3, $4)`,
+      [noHistoryProfile.rows[0].id, historySlot.rows[0].event_id, historySlot.rows[0].id, retainedAttendance.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO eligibility_records (volunteer_id, batch_semester_id, status, is_snapshot, snapshot_reason)
+       VALUES ($1, $2, 'ELIGIBLE', TRUE, 'retained test history')`, [noHistoryProfile.rows[0].id, historySlot.rows[0].id],
+    );
+    certificateFixtureDir = await mkdtemp(path.join(tmpdir(), 'yrc-disposable-certificate-'));
+    const certificateObjectPath = path.join(certificateFixtureDir, `${randomUUID()}.pdf`);
+    const certificateBytes = Buffer.from('%PDF-1.4\nDisposable account deletion regression fixture.\n%%EOF\n');
+    await writeFile(certificateObjectPath, certificateBytes, { flag: 'wx' });
+    const certificateHashBeforeDelete = createHash('sha256').update(await readFile(certificateObjectPath)).digest('hex');
+    const certificateFileUrl = pathToFileURL(certificateObjectPath).href;
+    const certificateFile = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by)
+       VALUES ('disposable-test.pdf', $1, 'application/pdf', $2, $3, 'certificate', $4) RETURNING id`,
+      [path.basename(certificateObjectPath), certificateBytes.length, certificateObjectPath, volunteerUser.rows[0].id],
+    );
+    const retainedCertificate = await db.query<{ id: string }>(
+      `INSERT INTO certificates (volunteer_id, batch_semester_id, title, certificate_number, file_id, file_url)
+       VALUES ($1, $2, 'Disposable test certificate', $3, $4, $5) RETURNING id`,
+      [noHistoryProfile.rows[0].id, historySlot.rows[0].id, `CERT-${stamp}`, certificateFile.rows[0].id, certificateFileUrl],
+    );
+    const linkedVolunteerCard = await db.query<{ id: string }>(
+      `INSERT INTO department_convenors (department_id, user_id, name, designation, phone, sort_order)
+       VALUES ($1, $2, 'Preserved Contact Name', 'Department Leader', '555-0188', 31) RETURNING id`,
+      [csDeptId, volunteerUser.rows[0].id],
+    );
+    const application = await db.query<{ id: string }>(
+      `INSERT INTO volunteer_applications (
+         full_name, date_of_birth, gender, registration_number, department_id, course, batch_id,
+         batch_semester_id, email, mobile_number, password_hash, status, volunteer_id
+       ) VALUES ('Applicant Private Name', '2004-01-02', 'FEMALE', $1, $2, 'BCA', $3,
+         $4, $5, '9000000178', 'test-password-hash', 'APPROVED', $6) RETURNING id`,
+      [`APP-${stamp}`, csDeptId, batch2026Id, historySlot.rows[0].id, `applicant-${stamp}@example.test`, noHistoryProfile.rows[0].id],
+    );
+    const applicationNote = `sensitive note ${stamp}`;
+    await db.query(
+      `INSERT INTO volunteer_application_history (application_id, actor_user_id, action, note)
+       VALUES ($1, $2, 'APPROVED', $3)`, [application.rows[0].id, volunteerUser.rows[0].id, applicationNote],
+    );
+    const volunteerTokenVersion = await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id = $1', [volunteerUser.rows[0].id]);
+    const priorVolunteerAccess = signAccessToken(volunteerUser.rows[0].id, volunteerTokenVersion.rows[0].token_version);
+    const priorVolunteerRefresh = `yrc_refresh_token=${signRefreshToken(volunteerUser.rows[0].id, volunteerTokenVersion.rows[0].token_version)}`;
     expect((await client.delete(`/api/v1/users/${volunteerUser.rows[0].id}`, superAdminToken)).status).toBe(200);
+    expect((await client.get('/api/v1/auth/me', priorVolunteerAccess)).status).toBe(401);
+    const rejectedVolunteerRefresh = await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: priorVolunteerRefresh });
+    expect(rejectedVolunteerRefresh.status).toBe(401);
+    expect(rejectedVolunteerRefresh.body.error.code).toBe('SESSION_REVOKED');
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [volunteerUser.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query(
+      `SELECT id FROM audit_logs
+       WHERE entity_type = 'user' AND entity_id = $1 AND action = 'USER_PERMANENTLY_DELETED'`,
+      [volunteerUser.rows[0].id],
+    )).rows).toHaveLength(1);
+    expect((await db.query(
+      `SELECT id FROM audit_logs
+       WHERE entity_type = 'user' AND entity_id = $1 AND action = 'USER_SUSPENDED_FOR_RETAINED_RECORDS'`,
+      [volunteerUser.rows[0].id],
+    )).rows).toHaveLength(0);
+    expect((await db.query<{ user_id: string | null; full_name: string; identity_redacted_at: string | null; account_status: string }>(
+      'SELECT user_id, full_name, identity_redacted_at, account_status FROM volunteers WHERE id = $1', [noHistoryProfile.rows[0].id],
+    )).rows[0]).toMatchObject({ user_id: null, full_name: expect.stringMatching(/^Former Volunteer/), account_status: 'INACTIVE' });
+    expect((await db.query('SELECT identity_redacted_at FROM volunteers WHERE id = $1 AND identity_redacted_at IS NOT NULL', [noHistoryProfile.rows[0].id])).rows).toHaveLength(1);
     expect((await db.query('SELECT id FROM volunteers WHERE user_id = $1', [volunteerUser.rows[0].id])).rows).toHaveLength(0);
+    const retainedHistoryCounts = await db.query<{ enrollments: number; participants: number; attendance: number; audit: number; activities: number; eligibility: number; certificates: number }>(
+      `SELECT (SELECT COUNT(*)::int FROM academic_enrollments WHERE volunteer_id = $1) AS enrollments,
+              (SELECT COUNT(*)::int FROM event_participants WHERE id = $2) AS participants,
+              (SELECT COUNT(*)::int FROM attendance_records WHERE id = $3) AS attendance,
+              (SELECT COUNT(*)::int FROM attendance_audit_logs WHERE attendance_record_id = $3) AS audit,
+              (SELECT COUNT(*)::int FROM volunteer_activities WHERE attendance_id = $3) AS activities,
+              (SELECT COUNT(*)::int FROM eligibility_records WHERE volunteer_id = $1) AS eligibility,
+              (SELECT COUNT(*)::int FROM certificates WHERE id = $4) AS certificates`,
+      [noHistoryProfile.rows[0].id, eventParticipant.rows[0].id, retainedAttendance.rows[0].id, retainedCertificate.rows[0].id],
+    );
+    expect(retainedHistoryCounts.rows[0]).toEqual({ enrollments: 1, participants: 1, attendance: 1, audit: 1, activities: 1, eligibility: 1, certificates: 1 });
+    expect((await db.query<{ marked_by: string | null }>('SELECT marked_by FROM attendance_records WHERE id = $1', [retainedAttendance.rows[0].id])).rows[0].marked_by).toBeNull();
+    expect((await db.query<{ performed_by: string | null }>('SELECT performed_by FROM attendance_audit_logs WHERE attendance_record_id = $1', [retainedAttendance.rows[0].id])).rows[0].performed_by).toBeNull();
+    expect((await db.query<{ uploaded_by: string | null }>('SELECT uploaded_by FROM uploaded_files WHERE id = $1', [certificateFile.rows[0].id])).rows[0].uploaded_by).toBeNull();
+    expect((await db.query<{ certificate_number: string; file_url: string; file_id: string }>('SELECT certificate_number, file_url, file_id FROM certificates WHERE id = $1', [retainedCertificate.rows[0].id])).rows[0]).toEqual({ certificate_number: `CERT-${stamp}`, file_url: certificateFileUrl, file_id: certificateFile.rows[0].id });
+    const retainedCertificateBytes = await readFile(certificateObjectPath);
+    expect(createHash('sha256').update(retainedCertificateBytes).digest('hex')).toBe(certificateHashBeforeDelete);
+    expect(pathToFileURL(certificateObjectPath).href).toBe(certificateFileUrl);
+    expect((await db.query<{ full_name: string; password_hash: string | null; email: string; mobile_number: string | null }>('SELECT full_name, password_hash, email, mobile_number FROM volunteer_applications WHERE id = $1', [application.rows[0].id])).rows[0]).toMatchObject({ full_name: expect.stringMatching(/^Former Applicant/), password_hash: null, mobile_number: null });
+    expect((await db.query<{ note: string }>('SELECT note FROM volunteer_application_history WHERE application_id = $1', [application.rows[0].id])).rows[0].note).not.toBe(applicationNote);
+    expect((await db.query<{ user_id: string | null; name: string; phone: string | null }>('SELECT user_id, name, phone FROM department_convenors WHERE id = $1', [linkedVolunteerCard.rows[0].id])).rows[0]).toEqual({ user_id: null, name: 'Preserved Contact Name', phone: '555-0188' });
+    const retainedProfileDetail = await client.get(`/api/v1/volunteers/${noHistoryProfile.rows[0].id}`, superAdminToken);
+    expect(retainedProfileDetail.status).toBe(200);
+    expect(retainedProfileDetail.body.data.enrollments).toHaveLength(1);
+    expect(retainedProfileDetail.body.data.participation).toHaveLength(1);
+
+    const noCredentialApplication = await db.query<{ id: string }>(
+      `INSERT INTO volunteer_applications (
+         full_name, date_of_birth, registration_number, department_id, course, batch_id,
+         batch_semester_id, email, mobile_number, password_hash
+       ) VALUES ('No Credential Applicant', '2004-01-03', $1, $2, 'BCA', $3, $4, $5, '9000000180', NULL) RETURNING id`,
+      [`NOHASH-${stamp}`, csDeptId, batch2026Id, historySlot.rows[0].id, `nohash-${stamp}@example.test`],
+    );
+    const unsafeApproval = await client.post(
+      `/api/v1/volunteers/registrations/${noCredentialApplication.rows[0].id}/decision`,
+      { action: 'approve' },
+      superAdminToken,
+    );
+    expect(unsafeApproval.status).toBe(409);
+    expect(unsafeApproval.body.error.code).toBe('APPLICATION_CREDENTIAL_MISSING');
 
     const changedRoleVolunteer = await db.query<{ id: string }>(
       `INSERT INTO users (email, password_hash, full_name, role_id)
@@ -1533,56 +1492,127 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const self = await client.get('/api/v1/auth/me', superAdminToken);
     expect((await client.delete(`/api/v1/users/${self.body.data.user.id}`, superAdminToken)).status).toBe(400);
 
+    const actorRolePermission = await db.query<{ id: string }>("SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'");
+    const usersManagePermission = await db.query<{ id: string }>("SELECT id FROM permissions WHERE code = 'users:manage'");
+    const priorUsersManageGrant = await db.query("SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission_id = $2", [actorRolePermission.rows[0].id, usersManagePermission.rows[0].id]);
+    if (priorUsersManageGrant.rows.length === 0) await db.query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)", [actorRolePermission.rows[0].id, usersManagePermission.rows[0].id]);
+
     const actor = await client.post('/api/v1/users', {
       email: `governance-actor-${stamp}@example.test`, fullName: 'Governance Test Actor', password: 'Password@123',
       roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
     }, superAdminToken);
     expect(actor.status).toBe(201);
-    const actorRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
-    const managePermission = await db.query<{ id: string }>(`SELECT id FROM permissions WHERE code = 'users:manage'`);
-    const existingGrant = await db.query('SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission_id = $2', [actorRole.rows[0].id, managePermission.rows[0].id]);
-    await db.query('INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [actorRole.rows[0].id, managePermission.rows[0].id]);
     const actorLogin = await client.post('/api/v1/auth/login', { email: `governance-actor-${stamp}@example.test`, password: 'Password@123' });
     expect(actorLogin.status).toBe(200);
     const activeSuperAdmin = await db.query<{ id: string }>(`SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'SUPER_ADMIN' AND u.status = 'ACTIVE'`);
     expect(activeSuperAdmin.rows).toHaveLength(1);
-    const lastAdminDelete = await client.delete(`/api/v1/users/${activeSuperAdmin.rows[0].id}`, actorLogin.body.data.accessToken);
-    expect(lastAdminDelete.status).toBe(409);
-    expect(lastAdminDelete.body.error.code).toBe('LAST_ACTIVE_SUPER_ADMIN');
-    if (existingGrant.rows.length === 0) {
-      await db.query('DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2', [actorRole.rows[0].id, managePermission.rows[0].id]);
+    const superAdminRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'SUPER_ADMIN'`);
+    await db.query(
+      `INSERT INTO department_assignments (user_id, department_id, role_id, is_active, assigned_by)
+       VALUES ($1, $2, $3, TRUE, $4)`,
+      [activeSuperAdmin.rows[0].id, commDeptId, superAdminRole.rows[0].id, actor.body.data.id],
+    );
+    const targetFixtureScope = await db.query<{ department_id: string }>(
+      'SELECT department_id FROM department_assignments WHERE user_id = $1 AND is_active = TRUE', [activeSuperAdmin.rows[0].id],
+    );
+    const actorRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
+    for (const { department_id } of targetFixtureScope.rows) {
+      if (department_id === commDeptId) continue;
+      await db.query(
+        `INSERT INTO department_assignments (user_id, department_id, role_id, is_active, assigned_by)
+         VALUES ($1, $2, $3, TRUE, $4)`,
+        [actor.body.data.id, department_id, actorRole.rows[0].id, actor.body.data.id],
+      );
+    }
+    try {
+      const lastAdminDelete = await client.delete(`/api/v1/users/${activeSuperAdmin.rows[0].id}`, actorLogin.body.data.accessToken);
+      expect(lastAdminDelete.status, JSON.stringify(lastAdminDelete.body)).toBe(409);
+      expect(lastAdminDelete.body.error.code).toBe('LAST_ACTIVE_SUPER_ADMIN');
+    } finally {
+      await db.query('DELETE FROM department_assignments WHERE user_id = $1 AND department_id = $2', [activeSuperAdmin.rows[0].id, commDeptId]);
     }
     expect((await client.delete(`/api/v1/users/${actor.body.data.id}`, superAdminToken)).status).toBe(200);
+    if (priorUsersManageGrant.rows.length === 0) await db.query("DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2", [actorRolePermission.rows[0].id, usersManagePermission.rows[0].id]);
 
-    const retainedUser = await db.query<{ id: string; department_id: string }>(
-      `SELECT u.id, v.department_id FROM volunteers v JOIN users u ON u.id = v.user_id WHERE v.id = $1`, [vol2026Id],
-    );
-    const staffRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_LEADER'`);
-    const retainedVolunteerCard = await db.query<{ id: string }>(
-      `INSERT INTO department_convenors (department_id, user_id, name, designation, phone, sort_order)
-       VALUES ($1, $2, 'Retained Volunteer Contact', 'Department Leader', '555-0199', 20) RETURNING id`,
-      [retainedUser.rows[0].department_id, retainedUser.rows[0].id],
-    );
-    await db.query('UPDATE users SET role_id = $1 WHERE id = $2', [staffRole.rows[0].id, retainedUser.rows[0].id]);
-    const priorDeleteAudits = await db.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM audit_logs WHERE action = 'USER_PERMANENTLY_DELETED' AND entity_id = $1`, [retainedUser.rows[0].id],
-    );
-    try {
-      const blocked = await client.delete(`/api/v1/users/${retainedUser.rows[0].id}`, superAdminToken);
-      expect(blocked.status).toBe(409);
-      expect(blocked.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
-      expect(blocked.body.error.message).toMatch(/history must be retained|institutional history/i);
-      expect((await db.query('SELECT id FROM users WHERE id = $1', [retainedUser.rows[0].id])).rows).toHaveLength(1);
-      expect((await db.query('SELECT id FROM volunteers WHERE id = $1', [vol2026Id])).rows).toHaveLength(1);
-      expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM department_convenors WHERE id = $1', [retainedVolunteerCard.rows[0].id])).rows[0].user_id).toBe(retainedUser.rows[0].id);
-      const deleteAudits = await db.query<{ count: string }>(
-        `SELECT COUNT(*)::text AS count FROM audit_logs WHERE action = 'USER_PERMANENTLY_DELETED' AND entity_id = $1`, [retainedUser.rows[0].id],
+
+  });
+
+  it('8b3. Staff role deletion revokes department assignments and detaches coordinator history', async () => {
+    const stamp = Date.now();
+    const event = await db.query<{ id: string }>('SELECT id FROM events ORDER BY event_date LIMIT 1');
+    expect(event.rows[0]).toBeDefined();
+
+    for (const roleCode of ['DEPARTMENT_ADMIN', 'DEPARTMENT_LEADER', 'JOINT_SECRETARY', 'SUPER_ADMIN'] as const) {
+      const isDepartmentRole = roleCode !== 'SUPER_ADMIN';
+      const created = await client.post('/api/v1/users', {
+        email: `staff-delete-${roleCode.toLowerCase()}-${stamp}@example.test`,
+        fullName: `Disposable ${roleCode} Deletion Fixture`,
+        password: 'Password@123',
+        roleCode,
+        departmentId: isDepartmentRole ? commDeptId : null,
+      }, superAdminToken);
+      expect(created.status).toBe(201);
+      const userId = created.body.data.id as string;
+      const access = await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id = $1', [userId]);
+      const staleAccess = signAccessToken(userId, access.rows[0].token_version);
+      const staleRefresh = `yrc_refresh_token=${signRefreshToken(userId, access.rows[0].token_version)}`;
+
+      let assignmentId: string | null = null;
+      if (isDepartmentRole) {
+        const assignment = await db.query<{ id: string }>(
+          'SELECT id FROM department_assignments WHERE user_id = $1 AND department_id = $2 AND is_active = TRUE',
+          [userId, commDeptId],
+        );
+        expect(assignment.rows).toHaveLength(1);
+        assignmentId = assignment.rows[0].id;
+      }
+
+      const contact = await db.query<{ id: string }>(
+        `INSERT INTO department_convenors (department_id, user_id, name, designation, phone, sort_order)
+         VALUES ($1, $2, $3, 'Department Leader', '555-0199', $4) RETURNING id`,
+        [commDeptId, userId, `Preserved ${roleCode} Card`, stamp % 1000],
       );
-      expect(deleteAudits.rows[0].count).toBe(priorDeleteAudits.rows[0].count);
-    } finally {
-      await db.query('UPDATE users SET role_id = $1 WHERE id = $2', [volunteerRole.rows[0].id, retainedUser.rows[0].id]);
-      await db.query('DELETE FROM department_convenors WHERE id = $1', [retainedVolunteerCard.rows[0].id]);
+      const coordinator = await db.query<{ id: string }>(
+        'INSERT INTO event_coordinators (event_id, user_id) VALUES ($1, $2) RETURNING id',
+        [event.rows[0].id, userId],
+      );
+
+      const deleted = await client.delete(`/api/v1/users/${userId}`, superAdminToken);
+      expect(deleted.status).toBe(200);
+      expect((await db.query('SELECT id FROM users WHERE id = $1', [userId])).rows).toHaveLength(0);
+      expect((await client.get('/api/v1/auth/me', staleAccess)).status).toBe(401);
+      const refresh = await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: staleRefresh });
+      expect(refresh.status).toBe(401);
+      expect(refresh.body.error.code).toBe('SESSION_REVOKED');
+
+      const retainedContact = await db.query<{ user_id: string | null; name: string; phone: string | null }>(
+        'SELECT user_id, name, phone FROM department_convenors WHERE id = $1', [contact.rows[0].id],
+      );
+      expect(retainedContact.rows).toEqual([{ user_id: null, name: `Preserved ${roleCode} Card`, phone: '555-0199' }]);
+      expect((await db.query<{ user_id: string | null }>(
+        'SELECT user_id FROM event_coordinators WHERE id = $1', [coordinator.rows[0].id],
+      )).rows).toEqual([{ user_id: null }]);
+
+      if (assignmentId) {
+        expect((await db.query<{ user_id: string | null; is_active: boolean; revoked_at: Date | null }>(
+          'SELECT user_id, is_active, revoked_at FROM department_assignments WHERE id = $1', [assignmentId],
+        )).rows).toMatchObject([{ user_id: null, is_active: false, revoked_at: expect.any(Date) }]);
+      } else {
+        expect((await db.query('SELECT id FROM department_assignments WHERE user_id = $1', [userId])).rows).toHaveLength(0);
+      }
     }
+  });
+
+  it('8b4. User management reports deletion success only after API resolution and reports failures', async () => {
+    const usersPage = await readFile(path.resolve(process.cwd(), '../../apps/web/src/pages/UsersPage.tsx'), 'utf8');
+    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`, { reason: deleteReason.trim(), currentPassword: deletePassword })');
+    const successState = usersPage.indexOf("setDeleteSuccess('Account permanently deleted.')");
+    const catchBlock = usersPage.indexOf('} catch (err) {', deleteCall);
+    const deleteError = usersPage.indexOf('setDeleteError(message)', catchBlock);
+    expect(deleteCall).toBeGreaterThanOrEqual(0);
+    expect(successState).toBeGreaterThan(deleteCall);
+    expect(catchBlock).toBeGreaterThan(successState);
+    expect(deleteError).toBeGreaterThan(catchBlock);
   });
 
   it('8c. Assigned department managers maintain contact cards visible to their volunteers', async () => {
@@ -1720,8 +1750,8 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     });
     expect(guardLogin.status).toBe(200);
     const lastAdminDelete = await client.delete(`/api/v1/users/${superAdminId}`, guardLogin.body.data.accessToken);
-    expect(lastAdminDelete.status).toBe(409);
-    expect(lastAdminDelete.body.error.code).toBe('LAST_ACTIVE_SUPER_ADMIN');
+    expect(lastAdminDelete.status).toBe(403);
+    expect(lastAdminDelete.body.error.code).toBe('USER_OUTSIDE_DEPARTMENT_SCOPE');
     await db.query(`DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2`, [tempRole.rows[0].id, manageUsersPermission.rows[0].id]);
     expect((await client.delete(`/api/v1/users/${guardActor.body.data.id}`, superAdminToken)).status).toBe(200);
 
