@@ -1,10 +1,14 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import serverless from 'serverless-http';
+import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as XLSX from 'xlsx';
 import { createBatchSchema } from '@yrc/shared';
 import { createApp, resolveClientIp } from '../app.js';
-import { isRetainedRecordForeignKeyViolation } from '../routes/users.routes.js';
 import type { DbPool } from '../db/client.js';
 import { seedInstitution } from '../db/seed.js';
 import { loadAuthenticatedUser } from '../middleware/auth.js';
@@ -13,6 +17,8 @@ import { hashPassword, verifyPassword } from '../utils/crypto.js';
 import { errorMiddleware } from '../utils/errors.js';
 import { lockRegistrationDetails } from '../utils/registration-lock.js';
 import { createTestPglitePool } from './pglite-adapter.js';
+import { LocalFilesystemStorageService, sha256Hex } from '../services/storage.service.js';
+import { signAccessToken } from '../utils/crypto.js';
 
 describe('Rate limiter client IP resolution', () => {
   it('prefers the validated Netlify address and uses only the serverless socket fallback', () => {
@@ -33,31 +39,6 @@ describe('Rate limiter client IP resolution', () => {
     expect(resolveClientIp(req)).toBe('192.0.2.30');
     req.socket.remoteAddress = undefined;
     expect(resolveClientIp(req)).toBe('unknown');
-  });
-});
-
-describe('Account deletion retained-record constraint classification', () => {
-  it('allows suspension fallback only for known retained-history constraints', () => {
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23503',
-      constraint: 'academic_enrollments_volunteer_id_fkey',
-    })).toBe(true);
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23001',
-      constraint: 'attendance_records_marked_by_fkey',
-    })).toBe(true);
-
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23503',
-      constraint: 'unrelated_audit_actor_fkey',
-    })).toBe(false);
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23503',
-    })).toBe(false);
-    expect(isRetainedRecordForeignKeyViolation({
-      code: '23505',
-      constraint: 'academic_enrollments_volunteer_id_fkey',
-    })).toBe(false);
   });
 });
 
@@ -225,13 +206,19 @@ function createClient(app: ReturnType<typeof createApp>) {
 
 describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligibility', () => {
   let db: DbPool;
+  let app: ReturnType<typeof createApp>;
   let client: ReturnType<typeof createClient>;
   let superAdminToken = '';
+  let storageRoot: string;
+  let storageService: LocalFilesystemStorageService;
 
   beforeAll(async () => {
     db = await createTestPglitePool();
     await seedInstitution(db);
-    client = createClient(createApp(db, { disableRateLimit: true }));
+    storageRoot = await mkdtemp(path.join(os.tmpdir(), 'yrc-storage-tests-'));
+    storageService = new LocalFilesystemStorageService(storageRoot);
+    app = createApp(db, { disableRateLimit: true, storageService });
+    client = createClient(app);
     const login = await client.post('/api/v1/auth/login', {
       email: 'admin.test@example.invalid',
       password: 'test-only-password-123',
@@ -241,6 +228,7 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
 
   afterAll(async () => {
     await db.close();
+    if (storageRoot) await rm(storageRoot, { recursive: true, force: true });
   });
 
   it('1. Scrypt password hashing & verification rejects wrong passwords', async () => {
@@ -501,5 +489,177 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
       password: 'NewSecurePassword@2026',
     });
     expect(newLogin.status).toBe(200);
+  });
+
+  it('7. Private durable files persist across app instances, enforce scope, verify checksums and survive account deletion', async () => {
+    const depts = await db.query<{ id: string }>('SELECT id FROM departments WHERE status = \'ACTIVE\' ORDER BY code LIMIT 2');
+    expect(depts.rows.length).toBe(2);
+    const deptA = depts.rows[0].id;
+    const deptB = depts.rows[1].id;
+    const category = await db.query<{ id: string }>('SELECT id FROM event_categories ORDER BY name LIMIT 1');
+    const adminRole = await db.query<{ id: string }>('SELECT id FROM roles WHERE code = \'DEPARTMENT_ADMIN\'');
+    const volunteerRole = await db.query<{ id: string }>('SELECT id FROM roles WHERE code = \'VOLUNTEER\'');
+    const superAdmin = await db.query<{ id: string }>('SELECT id FROM users WHERE email = \'admin.test@example.invalid\'');
+    const currentSemester = await db.query<{ semester_id: string; batch_semester_id: string; batch_id: string }>(
+      `SELECT bs.id AS batch_semester_id, bs.batch_id, bs.semester_id
+       FROM batch_semesters bs WHERE bs.is_current = TRUE ORDER BY bs.batch_id LIMIT 1`,
+    );
+    expect(category.rows[0]).toBeDefined();
+    expect(currentSemester.rows[0]).toBeDefined();
+
+    const makeDepartmentAdmin = async (departmentId: string, suffix: string) => {
+      const result = await db.query<{ id: string }>(
+        `INSERT INTO users (email, password_hash, full_name, role_id)
+         VALUES ($1, 'test-only-hash', $2, $3) RETURNING id`,
+        [`file-review-${suffix}@example.test`, `File Review ${suffix}`, adminRole.rows[0].id],
+      );
+      await db.query(
+        `INSERT INTO department_assignments (user_id, department_id, role_id, is_active, assigned_by)
+         VALUES ($1, $2, $3, TRUE, $4)`,
+        [result.rows[0].id, departmentId, adminRole.rows[0].id, superAdmin.rows[0].id],
+      );
+      return { id: result.rows[0].id, token: signAccessToken(result.rows[0].id, 1) };
+    };
+    const departmentAdminA = await makeDepartmentAdmin(deptA, 'a');
+    const departmentAdminB = await makeDepartmentAdmin(deptB, 'b');
+
+    const event = await db.query<{ id: string }>(
+      `INSERT INTO events (title, description, category_id, department_id, event_date, location, status, created_by)
+       VALUES ('Storage adapter fixture', 'Disposable file retrieval test', $1, $2, NOW(), 'Test room', 'PUBLISHED', $3)
+       RETURNING id`,
+      [category.rows[0].id, deptA, superAdmin.rows[0].id],
+    );
+    const pdf = Buffer.from('%PDF-1.7\nYRC disposable fixture\n');
+    const upload = await request(app)
+      .post(`/api/v1/events/${event.rows[0].id}/documentation`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .attach('file', pdf, { filename: 'event-report.pdf', contentType: 'application/pdf' });
+    expect(upload.status).toBe(201);
+    const eventFileId = upload.body.data.id as string;
+    const eventFile = await db.query<{ storage_key: string; sha256: string; storage_status: string }>(
+      'SELECT storage_key, sha256, storage_status FROM uploaded_files WHERE id = $1', [eventFileId],
+    );
+    expect(eventFile.rows[0]).toMatchObject({ sha256: sha256Hex(pdf), storage_status: 'READY' });
+    expect((await request(app).get(`/api/v1/files/${eventFileId}`)).status).toBe(401);
+    const crossDeptRead = await request(app)
+      .get(`/api/v1/files/${eventFileId}`)
+      .set('Authorization', `Bearer ${departmentAdminB.token}`);
+    expect(crossDeptRead.status).toBe(403);
+    const deptRead = await request(app)
+      .get(`/api/v1/files/${eventFileId}`)
+      .set('Authorization', `Bearer ${departmentAdminA.token}`);
+    expect(deptRead.status).toBe(200);
+    expect(deptRead.body).toEqual(pdf);
+
+    // A fresh app instance has no shared in-memory state; the file still resolves from its adapter root.
+    const secondInvocationApp = createApp(db, {
+      disableRateLimit: true,
+      storageService: new LocalFilesystemStorageService(storageRoot),
+    });
+    const secondInvocationRead = await request(secondInvocationApp)
+      .get(`/api/v1/files/${eventFileId}`)
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(secondInvocationRead.status).toBe(200);
+    expect(secondInvocationRead.body).toEqual(pdf);
+
+    const legacyBytes = Buffer.from('%PDF-1.7\nLegacy local fixture\n');
+    const legacyPath = path.join(storageRoot, 'events', 'legacy-fixture.pdf');
+    await mkdir(path.dirname(legacyPath), { recursive: true });
+    await writeFile(legacyPath, legacyBytes);
+    const legacyFile = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (
+         original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, entity_id, uploaded_by
+       ) VALUES ('legacy-report.pdf', $1, 'application/pdf', $2, $3, 'event_documentation', $4, $5) RETURNING id`,
+      [`legacy-${randomUUID()}.pdf`, legacyBytes.length, legacyPath, event.rows[0].id, superAdmin.rows[0].id],
+    );
+    const legacyRead = await request(app)
+      .get(`/api/v1/files/${legacyFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(legacyRead.status).toBe(200);
+    expect(legacyRead.body).toEqual(legacyBytes);
+
+    const storageKey = eventFile.rows[0].storage_key;
+    await writeFile(path.join(storageRoot, storageKey), Buffer.from('%PDF-1.7 tampered fixture'));
+    const checksumFailure = await request(app)
+      .get(`/api/v1/files/${eventFileId}`)
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(checksumFailure.status).toBe(503);
+    expect(checksumFailure.body.error.code).toBe('FILE_CHECKSUM_MISMATCH');
+    await writeFile(path.join(storageRoot, storageKey), pdf);
+
+    const makeVolunteer = async (departmentId: string, suffix: string) => {
+      const user = await db.query<{ id: string }>(
+        `INSERT INTO users (email, password_hash, full_name, role_id)
+         VALUES ($1, 'test-only-hash', $2, $3) RETURNING id`,
+        [`file-volunteer-${suffix}@example.test`, `File Volunteer ${suffix}`, volunteerRole.rows[0].id],
+      );
+      const volunteer = await db.query<{ id: string }>(
+        `INSERT INTO volunteers (
+           user_id, full_name, registration_number, department_id, course, batch_id,
+           current_semester_id, email, mobile_number, qr_token
+         ) VALUES ($1, $2, $3, $4, 'B.Sc. Test', $5, $6, $7, '9000000000', $8) RETURNING id`,
+        [user.rows[0].id, `File Volunteer ${suffix}`, `FILE-${suffix}-${randomUUID().slice(0, 8)}`,
+          departmentId, currentSemester.rows[0].batch_id, currentSemester.rows[0].semester_id,
+          `file-volunteer-${suffix}@example.test`, `KJU-YRC-FILE-${randomUUID()}`],
+      );
+      return { userId: user.rows[0].id, volunteerId: volunteer.rows[0].id, token: signAccessToken(user.rows[0].id, 1) };
+    };
+    const certificateOwner = await makeVolunteer(deptA, 'owner');
+    const otherVolunteer = await makeVolunteer(deptB, 'other');
+    const certificateBytes = Buffer.from('%PDF-1.7\nCertificate fixture\n');
+    const certificateKey = `certificates/${randomUUID()}`;
+    const certificateChecksum = sha256Hex(certificateBytes);
+    await storageService.put(certificateKey, certificateBytes, 'application/pdf', certificateChecksum);
+    const certificateFile = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (
+         original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by,
+         storage_provider, storage_key, sha256, storage_status
+       ) VALUES ('certificate.pdf', $1, 'application/pdf', $2, $3, 'certificate', $4, 'local', $5, $6, 'READY')
+       RETURNING id`,
+      [`${randomUUID()}.pdf`, certificateBytes.length, `object://local/${certificateKey}`,
+        certificateOwner.userId, certificateKey, certificateChecksum],
+    );
+    const certificate = await db.query<{ id: string }>(
+      `INSERT INTO certificates (volunteer_id, batch_semester_id, title, file_id, file_url)
+       VALUES ($1, $2, 'Fixture certificate', $3, 'legacy-reference-preserved') RETURNING id`,
+      [certificateOwner.volunteerId, currentSemester.rows[0].batch_semester_id, certificateFile.rows[0].id],
+    );
+    const ownerRead = await request(app)
+      .get(`/api/v1/files/${certificateFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${certificateOwner.token}`);
+    expect(ownerRead.status).toBe(200);
+    expect(ownerRead.body).toEqual(certificateBytes);
+    const otherVolunteerRead = await request(app)
+      .get(`/api/v1/files/${certificateFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${otherVolunteer.token}`);
+    expect(otherVolunteerRead.status).toBe(403);
+    const departmentCertificateRead = await request(app)
+      .get(`/api/v1/files/${certificateFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${departmentAdminB.token}`);
+    expect(departmentCertificateRead.status).toBe(403);
+    const authorizedDepartmentCertificateRead = await request(app)
+      .get(`/api/v1/files/${certificateFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${departmentAdminA.token}`);
+    expect(authorizedDepartmentCertificateRead.status).toBe(200);
+    expect(authorizedDepartmentCertificateRead.body).toEqual(certificateBytes);
+
+    const deleted = await request(app)
+      .delete(`/api/v1/users/${certificateOwner.userId}`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ reason: 'Disposable file preservation test.', currentPassword: 'test-only-password-123' });
+    expect(deleted.status).toBe(200);
+    expect((await request(app).get(`/api/v1/files/${certificateFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${certificateOwner.token}`)).status).toBe(401);
+    const preserved = await db.query<{ file_id: string; file_url: string; uploaded_by: string | null }>(
+      `SELECT c.file_id, c.file_url, uf.uploaded_by
+       FROM certificates c JOIN uploaded_files uf ON uf.id = c.file_id WHERE c.id = $1`,
+      [certificate.rows[0].id],
+    );
+    expect(preserved.rows[0]).toEqual({ file_id: certificateFile.rows[0].id, file_url: 'legacy-reference-preserved', uploaded_by: null });
+    const afterDeleteRead = await request(app)
+      .get(`/api/v1/files/${certificateFile.rows[0].id}`)
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(afterDeleteRead.status).toBe(200);
+    expect(afterDeleteRead.body).toEqual(certificateBytes);
   });
 });

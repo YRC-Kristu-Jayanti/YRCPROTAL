@@ -34,7 +34,7 @@ volunteersRouter.get(
     const status = (req.query.status as string | undefined)?.trim() ?? '';
 
     const params: unknown[] = [];
-    const where: string[] = [];
+    const where: string[] = ['v.identity_redacted_at IS NULL'];
 
     if (!isSuperAdmin(user)) {
       if (user.departmentIds.length === 0) {
@@ -224,7 +224,7 @@ volunteersRouter.post(
       const applicationRes = await tx.query<{
         id: string; status: string; department_id: string; full_name: string;
         registration_number: string; course: string; batch_id: string; batch_semester_id: string;
-        email: string; mobile_number: string; gender: string | null; blood_group: string | null; blood_connect_contact_consent: boolean; password_hash: string;
+        email: string; mobile_number: string | null; gender: string | null; blood_group: string | null; blood_connect_contact_consent: boolean; password_hash: string | null;
       }>(
         `SELECT * FROM volunteer_applications WHERE id = $1 FOR UPDATE`,
         [applicationId],
@@ -234,6 +234,9 @@ volunteersRouter.post(
       assertDepartmentAccess(req.authUser!, application.department_id);
 
       if (input.action === 'reconsider') {
+        if (!application.password_hash || !application.mobile_number) {
+          throw new AppError(409, 'APPLICATION_CREDENTIAL_MISSING', 'This application no longer has credentials and cannot be reopened for account approval.');
+        }
         if (application.status !== 'REJECTED') {
           throw new AppError(409, 'APPLICATION_NOT_REJECTED', 'Only rejected applications can be reconsidered.');
         }
@@ -308,6 +311,9 @@ volunteersRouter.post(
           [input.reason, req.authUser!.id, applicationId],
         );
       } else {
+        if (!application.password_hash || !application.mobile_number) {
+          throw new AppError(409, 'APPLICATION_CREDENTIAL_MISSING', 'This application has no password credential and cannot be approved.');
+        }
         await lockRegistrationDetails(
           tx,
           application.registration_number,
@@ -690,7 +696,7 @@ volunteersRouter.get(
   '/:id',
   asyncHandler(async (req, res) => {
     const volunteerId = z.string().uuid().parse(req.params.id);
-    const volRes = await req.db.query<{ department_id: string; user_id: string }>(
+    const volRes = await req.db.query<{ department_id: string; user_id: string | null }>(
       `SELECT v.*, d.code AS department_code, d.name AS department_name,
               ab.batch_code, ab.name AS batch_name,
               s.semester_number, s.label AS semester_label,
@@ -758,12 +764,15 @@ volunteersRouter.patch(
   requireAnyPermission([PERMISSIONS.VOLUNTEERS_CREATE_EDIT_DEPT]),
   asyncHandler(async (req, res) => {
     const volunteerId = z.string().uuid().parse(req.params.id);
-    const existing = await req.db.query<{ department_id: string; user_id: string; batch_id: string; current_semester_id: string }>(
-      `SELECT department_id, user_id, batch_id, current_semester_id FROM volunteers WHERE id = $1`,
+    const existing = await req.db.query<{ department_id: string; user_id: string | null; batch_id: string; current_semester_id: string; identity_redacted_at: string | null }>(
+      `SELECT department_id, user_id, batch_id, current_semester_id, identity_redacted_at FROM volunteers WHERE id = $1`,
       [volunteerId],
     );
     if (!existing.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Volunteer not found.');
     assertDepartmentAccess(req.authUser!, existing.rows[0].department_id);
+    if (existing.rows[0].identity_redacted_at) {
+      throw new AppError(409, 'VOLUNTEER_IDENTITY_REDACTED', 'This retained volunteer record is anonymized and cannot be edited as an active profile.');
+    }
 
     const input = z
       .object({

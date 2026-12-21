@@ -180,7 +180,8 @@ export function AppShell() {
       to: '/users',
       label: 'User Accounts',
       icon: <ShieldCheck className="w-4 h-4" />,
-      show: hasPermission(PERMISSIONS.USERS_MANAGE),
+      show: hasPermission(PERMISSIONS.USERS_MANAGE)
+        || (user?.role === ROLES.DEPARTMENT_ADMIN && hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED)),
     },
     {
       to: '/password-resets',

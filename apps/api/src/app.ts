@@ -20,9 +20,11 @@ import { eventsRouter } from './routes/events.routes.js';
 import { reportsRouter } from './routes/reports.routes.js';
 import { passwordResetsRouter } from './routes/password-resets.routes.js';
 import { settingsRouter } from './routes/settings.routes.js';
+import { filesRouter } from './routes/files.routes.js';
 import { usersRouter } from './routes/users.routes.js';
 import { volunteersRouter } from './routes/volunteers.routes.js';
 import { AppError, errorMiddleware } from './utils/errors.js';
+import { createStorageService, type StorageService } from './services/storage.service.js';
 
 export function resolveClientIp(req: express.Request): string {
   const valid = (value: string | undefined) => {
@@ -39,8 +41,9 @@ export function resolveClientIp(req: express.Request): string {
 
 const clientIpKey = (req: express.Request) => ipKeyGenerator(resolveClientIp(req));
 
-export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) {
+export function createApp(db: DbPool, options?: { disableRateLimit?: boolean; storageService?: StorageService }) {
   const app = express();
+  const storageService = options?.storageService ?? createStorageService();
   const normalizeOrigin = (value: string) => {
     try {
       return new URL(value).origin;
@@ -96,6 +99,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
   // Attach DB pool per request
   app.use((req, _res, next) => {
     req.db = db;
+    req.storageService = storageService;
     next();
   });
 
@@ -170,9 +174,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
   app.get('/api/v1/health', async (req, res, next) => {
     try {
       await req.db.query('SELECT 1');
-      // Keep this in sync with the latest schema required by the application.
-      // Migration 018 adds the coordinator account link used by contact management and account deletion.
-      const requiredMigration = '018_link_contacts_to_coordinator_accounts.sql';
+      // Migration 020 adds durable-file metadata consumed by uploads and retrieval.
+      const requiredMigration = '020_durable_file_storage.sql';
       const migration = await req.db.query<{ filename: string }>(
         `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
         [requiredMigration],
@@ -214,6 +217,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
   app.use('/api/v1/volunteers', volunteersRouter);
   app.use('/api/v1/batches', batchesRouter);
   app.use('/api/v1/events', eventsRouter);
+  app.use('/api/v1/files', filesRouter);
   app.use('/api/v1/attendance', attendanceRouter);
   app.use('/api/v1/convenors', convenorsRouter);
   app.use('/api/v1/eligibility', eligibilityRouter);

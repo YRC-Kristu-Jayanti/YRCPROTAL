@@ -82,7 +82,7 @@ settingsRouter.get(
            FROM attendance_audit_logs aal
            JOIN volunteers v ON v.id = aal.volunteer_id
            JOIN events e ON e.id = aal.event_id
-           JOIN users u ON u.id = aal.performed_by
+           LEFT JOIN users u ON u.id = aal.performed_by
            ORDER BY aal.performed_at DESC LIMIT $1`,
           [limit],
         ),
@@ -97,7 +97,7 @@ settingsRouter.get(
        FROM attendance_audit_logs aal
        JOIN volunteers v ON v.id = aal.volunteer_id
        JOIN events e ON e.id = aal.event_id
-       JOIN users u ON u.id = aal.performed_by
+       LEFT JOIN users u ON u.id = aal.performed_by
        WHERE v.department_id = ANY($1::uuid[])
        ORDER BY aal.performed_at DESC LIMIT $2`,
       [user.departmentIds, limit],

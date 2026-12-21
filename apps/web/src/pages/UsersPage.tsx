@@ -12,14 +12,19 @@ import {
   inputCls,
 } from '../components/ui/GlassUI';
 import { DepartmentPicker } from '../components/ui/DepartmentPicker';
+import { PERMISSIONS, ROLES } from '@yrc/shared';
 
 export function UsersPage() {
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, hasPermission } = useAuth();
+  const canManageAllUsers = hasPermission(PERMISSIONS.USERS_MANAGE);
+  const canReviewScopedUsers = currentUser?.role === ROLES.DEPARTMENT_ADMIN
+    && hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED);
   const [users, setUsers] = useState<any[]>([]);
   const [departments, setDepartments] = useState<any[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<any | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [creating, setCreating] = useState(false);
   const [actionUserId, setActionUserId] = useState<string | null>(null);
@@ -27,6 +32,10 @@ export function UsersPage() {
   const [listError, setListError] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
+  const [deleteImpact, setDeleteImpact] = useState<any | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [loadingDeleteImpact, setLoadingDeleteImpact] = useState(false);
+  const [deleteImpactError, setDeleteImpactError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState({
     email: '',
@@ -108,22 +117,45 @@ export function UsersPage() {
     }
   };
 
+  const reviewDeletion = async (u: any) => {
+    if (loadingDeleteImpact || deleting) return;
+    setDeleteTarget(u);
+    setDeleteConfirmation('');
+    setDeletePassword('');
+    setDeleteReason('');
+    setDeleteImpact(null);
+    setDeleteImpactError(null);
+    setDeleteError(null);
+    setDeleteSuccess(null);
+    setLoadingDeleteImpact(true);
+    try {
+      setDeleteImpact(await api.get(`/users/${u.id}/deletion-impact`));
+    } catch (err) {
+      setDeleteImpactError(err instanceof ApiError ? err.message : 'Could not load the deletion impact review.');
+    } finally {
+      setLoadingDeleteImpact(false);
+    }
+  };
+
   const permanentlyDeleteUser = async () => {
-    if (deleting || !deleteTarget || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
+    if (deleting || loadingDeleteImpact || !deleteImpact || !deleteTarget || deleteReason.trim().length < 10 || !deletePassword
+      || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
     setError(null);
     setDeleteError(null);
     setDeleteSuccess(null);
     setDeleting(true);
     try {
-      await api.delete(`/users/${deleteTarget.id}`);
+      await api.delete(`/users/${deleteTarget.id}`, { reason: deleteReason.trim(), currentPassword: deletePassword });
       setDeleteSuccess('Account permanently deleted.');
       setDeleteTarget(null);
       setDeleteConfirmation('');
+      setDeleteReason('');
+      setDeletePassword('');
+      setDeleteImpact(null);
       await load();
     } catch (err) {
       const message = err instanceof ApiError ? err.message : 'Failed to permanently delete this account.';
       setDeleteError(message);
-      if (err instanceof ApiError && err.code === 'USER_HAS_RETAINED_RECORDS') await load();
     } finally {
       setDeleting(false);
     }
@@ -134,11 +166,11 @@ export function UsersPage() {
       <PageHeader
         title="User & Role Governance"
         subtitle="Create, suspend, and manage institutional YRC user accounts and session security"
-        actions={
+        actions={canManageAllUsers ? (
           <button type="button" onClick={() => setCreateOpen(true)} disabled={creating} className={`${btnPrimaryCls} disabled:cursor-not-allowed disabled:opacity-50`}>
             <Plus className="w-4 h-4" /> Create Staff / Leader Account
           </button>
-        }
+        ) : undefined}
       />
 
       {error && <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 p-3 text-xs text-rose-200">{error}</div>}
@@ -188,7 +220,7 @@ export function UsersPage() {
                     {u.last_login_at ? new Date(u.last_login_at).toLocaleString() : 'Never'}
                   </td>
                   <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                    <button
+                    {canManageAllUsers && <><button
                       type="button"
                       onClick={() => void revokeSessions(u)}
                       disabled={actionUserId !== null || deleting}
@@ -212,24 +244,18 @@ export function UsersPage() {
                           <ShieldCheck className="w-3 h-3 text-emerald-400" /> Activate
                         </>
                       )}
-                    </button>
-                    <button
+                    </button></>}
+                    {(canManageAllUsers || canReviewScopedUsers) && <button
                       type="button"
-                      onClick={() => {
-                        setError(null);
-                        setDeleteError(null);
-                        setDeleteSuccess(null);
-                        setDeleteTarget(u);
-                        setDeleteConfirmation('');
-                      }}
-                      disabled={u.id === currentUser?.id || actionUserId !== null || deleting}
+                      onClick={() => void reviewDeletion(u)}
+                      disabled={u.id === currentUser?.id || actionUserId !== null || deleting || loadingDeleteImpact}
                       className={`${btnSecondaryCls} py-1 px-2.5 text-xs text-rose-300 disabled:cursor-not-allowed disabled:opacity-40`}
                       title={u.id === currentUser?.id
                         ? 'You cannot permanently delete your own account.'
                         : 'Permanently delete this account'}
                     >
                       <Trash2 className="w-3 h-3" /> Delete
-                    </button>
+                    </button>}
                   </td>
                 </tr>
               ))}
@@ -260,9 +286,12 @@ export function UsersPage() {
       <Modal
         open={Boolean(deleteTarget)}
         onClose={() => {
-          if (deleting) return;
+          if (deleting || loadingDeleteImpact) return;
           setDeleteTarget(null);
           setDeleteConfirmation('');
+          setDeletePassword('');
+          setDeleteReason('');
+          setDeleteImpact(null);
         }}
         title="Permanently Delete Account"
       >
@@ -271,10 +300,50 @@ export function UsersPage() {
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-100">
               <p className="font-semibold">This action cannot be undone.</p>
               <p className="mt-1 text-xs text-rose-100/80">
-                The account for {deleteTarget.full_name} ({deleteTarget.email}) will be permanently removed. A volunteer profile can be deleted only when no retained attendance, enrollment, eligibility, certificate, or other institutional history depends on it. Linked history will never be deleted.
+                The login account and credentials will be permanently removed. Required institutional history and certificate files will be retained; linked personal identity will be redacted where retention requires it. No files are deleted. Verify with your current password to continue.
               </p>
             </div>
+            {loadingDeleteImpact && <div role="status" className="rounded-lg border border-white/10 p-3 text-sm text-zinc-300">Loading account and retained-record review…</div>}
+            {deleteImpactError && <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/15 p-3 text-sm text-rose-100">{deleteImpactError}</div>}
+            {deleteImpact && <div className="rounded-xl border border-white/10 bg-black/20 p-4 text-xs text-zinc-300">
+              <p className="font-semibold text-white">Account review</p>
+              <p className="mt-1">{deleteImpact.account.fullName} · {deleteImpact.account.roleCode} · {deleteImpact.account.status}</p>
+              <p className="mt-1">Department: {deleteImpact.account.departments.map((d: any) => d.departmentName).join(', ') || 'None'}</p>
+              <p className="mt-1">Volunteer profile: {deleteImpact.account.hasVolunteerProfile ? 'Retained and anonymised' : 'Not associated'}</p>
+              <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
+                {Object.entries({
+                  Applications: deleteImpact.counts.applications,
+                  'Academic enrollments': deleteImpact.counts.academicEnrollments,
+                  Attendance: deleteImpact.counts.attendance,
+                  'Attendance audit': deleteImpact.counts.attendanceAudit,
+                  'Event participation': deleteImpact.counts.eventParticipation,
+                  Activities: deleteImpact.counts.activities,
+                  Eligibility: deleteImpact.counts.eligibility,
+                  Certificates: deleteImpact.counts.certificates,
+                  'Department assignments': deleteImpact.counts.departmentAssignments,
+                  'Event coordinator assignments': deleteImpact.counts.eventCoordinatorAssignments,
+                  'Uploaded file references': deleteImpact.counts.uploadedFiles,
+                  'Audit history': deleteImpact.counts.auditEntries,
+                  Notifications: deleteImpact.counts.notifications,
+                  'Announcement receipts': deleteImpact.counts.announcementReadReceipts,
+                }).map(([label, count]) => <p key={label}>{label}: <span className="font-semibold text-white">{count}</span></p>)}
+              </div>
+            </div>}
             {deleteError && <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/15 p-3 text-sm text-rose-100">{deleteError}</div>}
+            <label className="block text-xs font-medium text-zinc-300">
+              Current password
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={deletePassword}
+                onChange={(event) => setDeletePassword(event.target.value)}
+                className={`${inputCls} mt-2`}
+              />
+            </label>
+            <label className="block text-xs font-medium text-zinc-300">
+              Mandatory deletion reason (10–1000 characters)
+              <textarea rows={3} maxLength={1000} value={deleteReason} onChange={(event) => setDeleteReason(event.target.value)} className={`${inputCls} mt-2`} />
+            </label>
             <label className="block text-xs font-medium text-zinc-300">
               Type <span className="font-mono text-white">{deleteTarget.email}</span> to confirm
               <input
@@ -292,6 +361,9 @@ export function UsersPage() {
                 onClick={() => {
                   setDeleteTarget(null);
                   setDeleteConfirmation('');
+                  setDeleteReason('');
+                  setDeletePassword('');
+                  setDeleteImpact(null);
                 }}
                 className={btnSecondaryCls}
               >
@@ -299,7 +371,7 @@ export function UsersPage() {
               </button>
               <button
                 type="button"
-                disabled={deleting || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()}
+                disabled={deleting || loadingDeleteImpact || !deleteImpact || deleteReason.trim().length < 10 || !deletePassword || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()}
                 onClick={() => void permanentlyDeleteUser()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
               >

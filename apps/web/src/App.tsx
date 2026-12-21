@@ -163,7 +163,7 @@ export function App() {
             <Route
               path="users"
               element={
-                <ProtectedRoute requiredPermission={PERMISSIONS.USERS_MANAGE}>
+                <ProtectedRoute requiredPermission={[PERMISSIONS.USERS_MANAGE, PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED]}>
                   <UsersPage />
                 </ProtectedRoute>
               }

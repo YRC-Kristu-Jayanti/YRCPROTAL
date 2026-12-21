@@ -110,7 +110,7 @@ export function SettingsPage() {
                     <StatusBadge status={l.action} />
                   </div>
                   <p className="text-zinc-400 mt-1">{l.event_title} • Reason: {l.reason}</p>
-                  <p className="text-zinc-500 mt-0.5">By {l.performed_by_name} • {new Date(l.performed_at).toLocaleString()}</p>
+                  <p className="text-zinc-500 mt-0.5">By {l.performed_by_name ?? 'Deleted account'} • {new Date(l.performed_at).toLocaleString()}</p>
                 </div>
               ))
             )}
