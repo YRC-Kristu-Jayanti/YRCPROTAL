@@ -392,11 +392,47 @@ describe('Humanities department restructure', () => {
     expect(retainedCards.rows).toHaveLength(sourceCodes.length);
     expect(retainedCards.rows.every((card) => card.department_id === humanitiesId && card.phone === '555-0144')).toBe(true);
 
-    const registrationOptions = await request(createApp(db, { disableRateLimit: true })).get('/api/v1/auth/registration-options');
+    const registrationApp = createApp(db, { disableRateLimit: true });
+    const registrationOptions = await request(registrationApp).get('/api/v1/auth/registration-options');
     expect(registrationOptions.status).toBe(200);
     const activeCodes = registrationOptions.body.data.departments.map((department: { code: string }) => department.code);
     expect(activeCodes).toContain('HUM');
     for (const code of sourceCodes) expect(activeCodes).not.toContain(code);
+    const humanitiesOption = registrationOptions.body.data.departments.find((department: { code: string }) => department.code === 'HUM');
+    expect(humanitiesOption).toMatchObject({ id: humanitiesId, code: 'HUM', name: 'Humanities' });
+    const testBatch = await db.query<{ batch_id: string }>(
+      'SELECT batch_id FROM batch_semesters WHERE id = $1', [batchSemesterId],
+    );
+    const humanitiesRegistration = await request(registrationApp).post('/api/v1/auth/register').send({
+      fullName: 'Disposable Humanities Registration',
+      dateOfBirth: '2005-03-03',
+      registrationNumber: 'HUM-NEW-REG-2026',
+      departmentId: humanitiesOption.id,
+      course: 'BA Humanities',
+      batchId: testBatch.rows[0].batch_id,
+      email: 'humanities.registration@kristujayanti.com',
+      mobileNumber: '9000000123',
+      password: 'Humanities@2026',
+      confirmPassword: 'Humanities@2026',
+      termsAccepted: true,
+    });
+    expect(humanitiesRegistration.status).toBe(201);
+    const testSuperAdmin = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ('humanities.registration.admin@example.test', 'test-hash', 'Humanities Registration Test Admin',
+               (SELECT id FROM roles WHERE code = 'SUPER_ADMIN')) RETURNING id`,
+    );
+    const approval = await request(registrationApp).post(`/api/v1/volunteers/registrations/${humanitiesRegistration.body.data.applicationId}/decision`)
+      .set('Authorization', `Bearer ${signAccessToken(testSuperAdmin.rows[0].id, 1)}`)
+      .send({ action: 'approve', emailOwnershipVerified: true });
+    expect(approval.status).toBe(200);
+    const createdVolunteer = await db.query<{ department_id: string }>(
+      `SELECT v.department_id
+       FROM volunteer_applications a JOIN volunteers v ON v.id = a.volunteer_id
+       WHERE a.id = $1`,
+      [humanitiesRegistration.body.data.applicationId],
+    );
+    expect(createdVolunteer.rows).toEqual([{ department_id: humanitiesId }]);
     for (const code of ['CA', 'CSTD']) {
       expect((await db.query('SELECT department_id FROM volunteers WHERE id = $1', [volunteerIds.get(code)])).rows[0].department_id)
         .toBe(sourceDepartmentIdsValue(code));
@@ -408,7 +444,7 @@ describe('Humanities department restructure', () => {
       .set('Authorization', `Bearer ${humanitiesLeaderToken}`);
     expect(humanitiesVolunteerList.status).toBe(200);
     expect(humanitiesVolunteerList.body.data.map((volunteer: { registration_number: string }) => volunteer.registration_number).sort())
-      .toEqual(sourceCodes.map((code) => `HUM-${code}-2026`).sort());
+      .toEqual([...sourceCodes.map((code) => `HUM-${code}-2026`), 'HUM-NEW-REG-2026'].sort());
 
     // The leader's real attendance permission is an authorized management action
     // on a migrated volunteer, and the API checks both event and volunteer scope.

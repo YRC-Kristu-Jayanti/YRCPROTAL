@@ -494,11 +494,22 @@ export function AppShell() {
         <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
           <section role="dialog" aria-modal="true" aria-labelledby="department-restructure-title" className="w-full max-w-lg rounded-3xl border border-rose-400/25 bg-[#171316] p-6 shadow-2xl">
             <p className="text-[10px] font-semibold uppercase tracking-[.2em] text-rose-300">Department update</p>
-            <h2 id="department-restructure-title" className="mt-2 text-xl font-bold text-white">Your YRC department is now Humanities</h2>
+            <h2 id="department-restructure-title" className="mt-2 text-xl font-bold text-white">Department Update</h2>
             {departmentNoticeLoading && <p role="status" className="mt-3 text-sm text-zinc-300">Loading your department update…</p>}
-            {departmentNotice && <p className="mt-3 text-sm leading-6 text-zinc-300">
-              Your previous department was <span className="font-semibold text-white">{departmentNotice.previous_department_name}</span> ({departmentNotice.previous_department_code}); it is now <span className="font-semibold text-white">{departmentNotice.new_department_name}</span>. Your registration and existing institutional records have been preserved.
-            </p>}
+            {departmentNotice && <>
+              <p className="mt-3 text-sm leading-6 text-zinc-300">Your YRC department has been updated as part of the university&apos;s department restructuring.</p>
+              <dl className="mt-4 grid gap-3 rounded-2xl border border-white/10 bg-white/[.03] p-4 text-sm sm:grid-cols-2">
+                <div>
+                  <dt className="text-xs font-medium text-zinc-400">Previous Department</dt>
+                  <dd className="mt-1 font-semibold text-white">{departmentNotice.previous_department_name}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-medium text-zinc-400">New Department</dt>
+                  <dd className="mt-1 font-semibold text-white">{departmentNotice.new_department_name}</dd>
+                </div>
+              </dl>
+              <p className="mt-4 text-sm leading-6 text-zinc-300">Your existing registration, credits, attendance, activities, eligibility and certificates have been preserved. No action is required from you.</p>
+            </>}
             {departmentNoticeError && <p role="alert" className="mt-3 text-sm text-rose-200">{departmentNoticeError}</p>}
             <div className="mt-6 flex justify-end">
               {departmentNotice ? (
