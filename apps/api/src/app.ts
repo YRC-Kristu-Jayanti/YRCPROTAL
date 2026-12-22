@@ -171,8 +171,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
     try {
       await req.db.query('SELECT 1');
       // Keep this in sync with the latest schema required by the application.
-      // Migration 021 adds the scoped account-deletion permission.
-      const requiredMigration = '021_scoped_account_deletion_permission.sql';
+      // Migration 022 adds the Humanities notice table used by the client.
+      const requiredMigration = '022_humanities_department_restructure.sql';
       const migration = await req.db.query<{ filename: string }>(
         `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
         [requiredMigration],

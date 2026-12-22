@@ -94,7 +94,7 @@ reportsRouter.get(
                 COUNT(v.id)::int AS "Total Volunteers"
          FROM departments d
          LEFT JOIN volunteers v ON v.department_id = d.id
-         ${deptFilterIds ? 'WHERE d.id = ANY($1::uuid[])' : ''}
+         WHERE d.status = 'ACTIVE' ${deptFilterIds ? 'AND d.id = ANY($1::uuid[])' : ''}
          GROUP BY d.id ORDER BY d.name`,
         deptFilterIds ? [deptFilterIds] : [],
       );
@@ -208,7 +208,7 @@ reportsRouter.get(
          LEFT JOIN volunteers v ON v.department_id = d.id
          LEFT JOIN attendance_records ar ON ar.volunteer_id = v.id
          LEFT JOIN eligibility_records er ON er.volunteer_id = v.id AND er.is_snapshot = FALSE
-         ${deptFilterIds ? 'WHERE d.id = ANY($1::uuid[])' : ''}
+         WHERE d.status = 'ACTIVE' ${deptFilterIds ? 'AND d.id = ANY($1::uuid[])' : ''}
          GROUP BY d.id ORDER BY "Eligibility Rate %" DESC, d.name ASC`,
         deptFilterIds ? [deptFilterIds] : [],
       );

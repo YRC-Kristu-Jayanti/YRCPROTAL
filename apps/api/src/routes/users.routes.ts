@@ -125,6 +125,14 @@ usersRouter.post(
         throw new AppError(400, 'DEPARTMENT_REQUIRED', 'Department assignment is required for department roles.');
       }
 
+      if (input.departmentId) {
+        const department = await tx.query<{ id: string }>(
+          `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+          [input.departmentId],
+        );
+        if (!department.rows[0]) throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Select an active department for this account.');
+      }
+
       const passwordHash = await hashPassword(input.password);
       const userRes = await tx.query<{ id: string }>(
         `INSERT INTO users (email, password_hash, full_name, role_id, status)
@@ -218,6 +226,13 @@ usersRouter.patch(
       }
 
       if (input.departmentId !== undefined) {
+        if (input.departmentId) {
+          const department = await tx.query<{ id: string }>(
+            `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+            [input.departmentId],
+          );
+          if (!department.rows[0]) throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Select an active department for this account.');
+        }
         await tx.query(
           `UPDATE department_assignments SET is_active = FALSE, revoked_at = NOW() WHERE user_id = $1 AND is_active = TRUE`,
           [userId],

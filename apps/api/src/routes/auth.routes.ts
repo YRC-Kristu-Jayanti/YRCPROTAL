@@ -318,6 +318,51 @@ authRouter.get(
   }),
 );
 
+authRouter.get(
+  '/department-restructure-notice',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const volunteerId = req.authUser!.role === 'VOLUNTEER' ? req.authUser!.volunteerId : null;
+    if (!volunteerId) {
+      res.json({ success: true, data: { notice: null } });
+      return;
+    }
+
+    const result = await req.db.query<{
+      previous_department_code: string;
+      previous_department_name: string;
+      new_department_name: string;
+    }>(
+      `SELECT previous_department_code, previous_department_name, new_department_name
+       FROM volunteer_department_migration_notices
+       WHERE volunteer_id = $1 AND acknowledged_at IS NULL`,
+      [volunteerId],
+    );
+    res.json({ success: true, data: { notice: result.rows[0] ?? null } });
+  }),
+);
+
+authRouter.post(
+  '/department-restructure-notice/acknowledge',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const volunteerId = req.authUser!.role === 'VOLUNTEER' ? req.authUser!.volunteerId : null;
+    if (!volunteerId) throw new AppError(404, 'DEPARTMENT_NOTICE_NOT_FOUND', 'No department update notice is pending.');
+
+    const result = await req.db.query(
+      `UPDATE volunteer_department_migration_notices
+       SET acknowledged_at = COALESCE(acknowledged_at, NOW())
+       WHERE volunteer_id = $1
+       RETURNING volunteer_id`,
+      [volunteerId],
+    );
+    if (!result.rows[0]) {
+      throw new AppError(404, 'DEPARTMENT_NOTICE_NOT_FOUND', 'No department update notice is pending.');
+    }
+    res.json({ success: true, data: { acknowledged: true } });
+  }),
+);
+
 authRouter.post(
   '/logout',
   requireAuth,

@@ -60,8 +60,9 @@ export function UsersPage() {
   useEffect(() => {
     void load();
     api.get<any[]>('/departments').then((depts) => {
-      setDepartments(depts);
-      setForm((f) => ({ ...f, departmentId: f.departmentId || depts[0]?.id || '' }));
+      const activeDepartments = depts.filter((department) => department.status === 'ACTIVE');
+      setDepartments(activeDepartments);
+      setForm((f) => ({ ...f, departmentId: f.departmentId || activeDepartments[0]?.id || '' }));
     }).catch((err) => {
       setError(err instanceof ApiError ? err.message : 'Could not load departments for account creation.');
     });
