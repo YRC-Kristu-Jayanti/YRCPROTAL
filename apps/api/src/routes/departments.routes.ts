@@ -220,6 +220,13 @@ departmentsRouter.post(
     }
 
     const result = await req.db.withTransaction(async (tx) => {
+      const activeDepartment = await tx.query<{ id: string }>(
+        `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+        [deptId],
+      );
+      if (!activeDepartment.rows[0]) {
+        throw new AppError(409, 'DEPARTMENT_INACTIVE', 'Assignments can only be made to an active department.');
+      }
       const roleRes = await tx.query<{ id: string }>(`SELECT id FROM roles WHERE code = $1`, [
         input.roleCode,
       ]);

@@ -60,7 +60,7 @@ export function EventsPage() {
       api.get<any[]>('/departments'),
     ]).then(([cats, depts]) => {
       setCategories(cats);
-      setDepartments(depts);
+      setDepartments(depts.filter((department) => department.status === 'ACTIVE'));
       setForm((f) => ({
         ...f,
         categoryId: cats[0]?.id ?? '',

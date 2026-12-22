@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -139,17 +139,17 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.status).toBe(200);
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
-    expect(res.body.data.databaseSchema).toBe('021_scoped_account_deletion_permission.sql');
+    expect(res.body.data.databaseSchema).toBe('022_humanities_department_restructure.sql');
   });
 
   it('1b. Health check blocks deployment while the coordinator contact migration is missing', async () => {
-    await db.query(`DELETE FROM schema_migrations WHERE filename = '021_scoped_account_deletion_permission.sql'`);
+    await db.query(`DELETE FROM schema_migrations WHERE filename = '022_humanities_department_restructure.sql'`);
     try {
       const response = await client.get('/api/v1/health');
       expect(response.status).toBe(503);
       expect(response.body.error.code).toBe('DATABASE_MIGRATIONS_PENDING');
     } finally {
-      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('021_scoped_account_deletion_permission.sql') ON CONFLICT DO NOTHING`);
+      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('022_humanities_department_restructure.sql') ON CONFLICT DO NOTHING`);
     }
   });
 
@@ -234,60 +234,59 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
   });
 
   it('2a. Department migration merges a pre-existing CSTD department into starter CS references', async () => {
-    const starter = await db.query<{ id: string }>(`SELECT id FROM departments WHERE code = 'CSTD'`);
-    const starterId = starter.rows[0].id;
-    await db.query(`UPDATE departments SET code = 'CS' WHERE id = $1`, [starterId]);
-    const custom = await db.query<{ id: string }>(
-      `INSERT INTO departments (code, name, status) VALUES ('CSTD', 'Custom Computational Studies', 'ACTIVE') RETURNING id`,
-    );
-    const user = await db.query<{ id: string }>(
-      `SELECT id FROM users WHERE email = 'admin.test@example.invalid'`,
-    );
-    const role = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
-    await db.query(
-      `INSERT INTO department_assignments (user_id, department_id, role_id, is_active)
-       VALUES ($1, $2, $3, FALSE)`,
-      [user.rows[0].id, custom.rows[0].id, role.rows[0].id],
-    );
-    const starterHum = await db.query<{ id: string }>(`SELECT id FROM departments WHERE code = 'SSL'`);
-    const starterHumId = starterHum.rows[0].id;
-    await db.query(`UPDATE departments SET code = 'HUM' WHERE id = $1`, [starterHumId]);
-    const customSsl = await db.query<{ id: string }>(
-      `INSERT INTO departments (code, name, status) VALUES ('SSL', 'Custom Social Sciences', 'ACTIVE') RETURNING id`,
-    );
-    await db.query(
-      `INSERT INTO department_assignments (user_id, department_id, role_id, is_active)
-       VALUES ($1, $2, $3, TRUE)`,
-      [user.rows[0].id, customSsl.rows[0].id, role.rows[0].id],
-    );
-
-    const migration = await readFile(
-      path.join(getMigrationsDir(), '003_seed_university_departments.sql'),
-      'utf8',
-    );
-    await db.query(migration);
-
-    const merged = await db.query<{ department_id: string; is_active: boolean }>(
-      `SELECT department_id, is_active FROM department_assignments WHERE user_id = $1 AND role_id = $2`,
-      [user.rows[0].id, role.rows[0].id],
-    );
-    const canonical = await db.query<{ id: string; name: string }>(
-      `SELECT id, name FROM departments WHERE code = 'CSTD'`,
-    );
-    expect(merged.rows.map((row) => row.department_id)).toContain(starterId);
-    expect(canonical.rows[0]).toMatchObject({
-      id: starterId,
-      name: 'Department of Computational Studies',
-    });
-    const canonicalSsl = await db.query<{ id: string; name: string }>(
-      `SELECT id, name FROM departments WHERE code = 'SSL'`,
-    );
-    expect(merged.rows.map((row) => row.department_id)).toContain(starterHumId);
-    expect(canonicalSsl.rows[0]).toMatchObject({
-      id: starterHumId,
-      name: 'Department of Social Sciences and Languages',
-    });
-    expect(merged.rows.find((row) => row.department_id === starterHumId)?.is_active).toBe(true);
+    const legacyDb = await createTestPglitePool();
+    const legacyMigrationDir = await mkdtemp(path.join(tmpdir(), 'yrc-legacy-department-migration-'));
+    try {
+      const migrationsDir = getMigrationsDir();
+      for (const filename of (await readdir(migrationsDir)).filter((file) => /^00[12]_.*\.sql$/.test(file))) {
+        await copyFile(path.join(migrationsDir, filename), path.join(legacyMigrationDir, filename));
+      }
+      await runMigrations(legacyDb, legacyMigrationDir);
+      const starter = await legacyDb.query<{ id: string }>(
+        `INSERT INTO departments (code, name) VALUES ('CSTD', 'Starter CS'), ('SSL', 'Starter Humanities') RETURNING id`,
+      );
+      const starterId = starter.rows[0].id;
+      const starterHumId = starter.rows[1].id;
+      await legacyDb.query(`UPDATE departments SET code = 'CS' WHERE id = $1`, [starterId]);
+      const custom = await legacyDb.query<{ id: string }>(
+        `INSERT INTO departments (code, name) VALUES ('CSTD', 'Custom Computational Studies') RETURNING id`,
+      );
+      await legacyDb.query(`UPDATE departments SET code = 'HUM' WHERE id = $1`, [starterHumId]);
+      const customSsl = await legacyDb.query<{ id: string }>(
+        `INSERT INTO departments (code, name) VALUES ('SSL', 'Custom Social Sciences') RETURNING id`,
+      );
+      const user = await legacyDb.query<{ id: string }>(
+        `INSERT INTO users (email, password_hash, full_name, role_id)
+         VALUES ('legacy.department.admin@example.invalid', 'test-hash', 'Legacy Department Admin',
+                 (SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN')) RETURNING id`,
+      );
+      const role = await legacyDb.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
+      await legacyDb.query(
+        `INSERT INTO department_assignments (user_id, department_id, role_id, is_active)
+         VALUES ($1, $2, $3, FALSE), ($1, $4, $3, TRUE)`,
+        [user.rows[0].id, custom.rows[0].id, role.rows[0].id, customSsl.rows[0].id],
+      );
+      const migration = await readFile(path.join(migrationsDir, '003_seed_university_departments.sql'), 'utf8');
+      await legacyDb.query(migration);
+      const merged = await legacyDb.query<{ department_id: string; is_active: boolean }>(
+        `SELECT department_id, is_active FROM department_assignments WHERE user_id = $1 AND role_id = $2`,
+        [user.rows[0].id, role.rows[0].id],
+      );
+      const canonical = await legacyDb.query<{ id: string; name: string }>(
+        `SELECT id, name FROM departments WHERE code = 'CSTD'`,
+      );
+      expect(merged.rows.map((row) => row.department_id)).toContain(starterId);
+      expect(canonical.rows[0]).toMatchObject({ id: starterId, name: 'Department of Computational Studies' });
+      const canonicalSsl = await legacyDb.query<{ id: string; name: string }>(
+        `SELECT id, name FROM departments WHERE code = 'SSL'`,
+      );
+      expect(merged.rows.map((row) => row.department_id)).toContain(starterHumId);
+      expect(canonicalSsl.rows[0]).toMatchObject({ id: starterHumId, name: 'Department of Social Sciences and Languages' });
+      expect(merged.rows.find((row) => row.department_id === starterHumId)?.is_active).toBe(true);
+    } finally {
+      await legacyDb.close();
+      await rm(legacyMigrationDir, { recursive: true, force: true });
+    }
   });
 
   it('3. Department setup & Department Admin assignment with RBAC boundaries', async () => {
