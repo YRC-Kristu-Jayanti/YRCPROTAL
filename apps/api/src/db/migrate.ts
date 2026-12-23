@@ -372,19 +372,30 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
 
         to_regclass('public.maintenance_mode_config') IS NOT NULL AS table023_maint,
         (SELECT COUNT(*)::int FROM information_schema.columns WHERE table_schema='public' AND table_name='maintenance_mode_config' AND column_name IN ('id','is_enabled','headline','description','footer','maintenance_reason','expected_return_at','enabled_by','enabled_at','disabled_by','disabled_at','updated_by','updated_at')) AS columns023_maint,
-        (SELECT COUNT(*)::int FROM pg_constraint c WHERE c.conrelid=to_regclass('public.maintenance_mode_config') AND c.convalidated AND c.contype IN ('p','f','c')) AS constraints023_maint,
-        COALESCE((SELECT EXISTS (SELECT 1 FROM maintenance_mode_config WHERE id = TRUE)), FALSE) AS row023_maint
+        (SELECT COUNT(*)::int FROM pg_constraint c WHERE c.conrelid=to_regclass('public.maintenance_mode_config') AND c.convalidated AND c.contype IN ('p','f','c')) AS constraints023_maint
     `;
-    const inspectSchema = () => tx.query<{
-      f020: number; f020_present: number; c020: number; c020_present: number; i020: boolean; i020_present: boolean;
-      table023: boolean; columns023: number; foreign_keys023: number; checks023: number; primary_key023: boolean; constraints023_total: number;
-      unique_index023: boolean; target_index023: boolean; unique_index023_present: boolean; target_index023_present: boolean;
-      permission023: boolean; permission023_assignments: number; permission023_wrong_roles: boolean; permission021: boolean; permission021_assignments: number; broad_permission021: boolean;
-      table024: boolean; manifest024: boolean; indexes024: number; indexes024_present: number; columns024: number; columns024_present: number; constraints024: number; constraints024_names: number; constraints024_exact: number; constraints024_total: number; manifest_fk024: boolean;
-      fk025: boolean; nullable025: boolean; set_null025: boolean; restrict025: boolean; table025: boolean;
-      table022: boolean; index022: boolean; index022_present: boolean; hum_active_022: boolean; inactive_sources_022: number;
-      table023_maint: boolean; columns023_maint: number; constraints023_maint: number; row023_maint: boolean;
-    }>(schemaSql);
+    const inspectSchema = async () => {
+      const base = await tx.query<{
+        f020: number; f020_present: number; c020: number; c020_present: number; i020: boolean; i020_present: boolean;
+        table023: boolean; columns023: number; foreign_keys023: number; checks023: number; primary_key023: boolean; constraints023_total: number;
+        unique_index023: boolean; target_index023: boolean; unique_index023_present: boolean; target_index023_present: boolean;
+        permission023: boolean; permission023_assignments: number; permission023_wrong_roles: boolean; permission021: boolean; permission021_assignments: number; broad_permission021: boolean;
+        table024: boolean; manifest024: boolean; indexes024: number; indexes024_present: number; columns024: number; columns024_present: number; constraints024: number; constraints024_names: number; constraints024_exact: number; constraints024_total: number; manifest_fk024: boolean;
+        fk025: boolean; nullable025: boolean; set_null025: boolean; restrict025: boolean; table025: boolean;
+        table022: boolean; index022: boolean; index022_present: boolean; hum_active_022: boolean; inactive_sources_022: number;
+        table023_maint: boolean; columns023_maint: number; constraints023_maint: number;
+      }>(schemaSql);
+      const row = base.rows[0];
+      if (!row) return { rows: [] as Array<typeof row & { row023_maint: boolean }> };
+      let row023_maint = false;
+      if (row.table023_maint) {
+        const maintRow = await tx.query<{ exists: boolean }>(
+          'SELECT EXISTS (SELECT 1 FROM maintenance_mode_config WHERE id = TRUE) AS exists',
+        );
+        row023_maint = Boolean(maintRow.rows[0]?.exists);
+      }
+      return { rows: [{ ...row, row023_maint }] };
+    };
     const schema = await inspectSchema();
     const current = schema.rows[0];
     if (!current) throw new TargetedMigrationRefusedError('Could not inspect workflow migration preconditions.');

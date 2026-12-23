@@ -87,8 +87,10 @@ function fakePool(options: {
           table023_maint: isComplete || isPartial023Maint,
           columns023_maint: isComplete ? 13 : isPartial023Maint ? 4 : 0,
           constraints023_maint: isComplete ? 8 : isPartial023Maint ? 2 : 0,
-          row023_maint: isComplete,
         } as unknown as T]);
+      }
+      if (text.includes('FROM maintenance_mode_config WHERE id = TRUE')) {
+        return result([{ exists: schema === 'complete' } as unknown as T]);
       }
       if (text.includes('INSERT INTO schema_migrations')) {
         applied.add(String(params?.[0]));
