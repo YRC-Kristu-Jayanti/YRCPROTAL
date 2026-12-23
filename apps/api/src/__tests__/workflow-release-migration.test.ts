@@ -7,7 +7,7 @@ function result<T extends QueryResultRow>(rows: T[] = []): QueryResult<T> {
   return { rows, command: '', rowCount: rows.length, oid: 0, fields: [] };
 }
 
-type SchemaState = 'empty' | 'complete' | 'partial020' | 'partial023' | 'partial024' | 'partial025';
+type SchemaState = 'empty' | 'complete' | 'partial020' | 'partial022' | 'partial023_maint' | 'partial023' | 'partial024' | 'partial025' | 'staging_pending_022_023maint' | 'post022_pending_023maint';
 function fakePool(options: {
   applied?: string[]; schema?: SchemaState; missing019?: boolean; missing021?: boolean;
   duplicate020?: boolean; unexpected022?: boolean; bad021Permission?: boolean; bad024ConstraintName?: boolean; bad023Permission?: boolean;
@@ -47,44 +47,58 @@ function fakePool(options: {
       if (text.includes('AS f020_present')) {
         const isComplete = schema === 'complete';
         const isEmpty = schema === 'empty';
+        const isStagingPending = schema === 'staging_pending_022_023maint';
+        const isPost022Pending = schema === 'post022_pending_023maint';
         const isPartial020 = schema === 'partial020';
+        const isPartial022 = schema === 'partial022';
+        const isPartial023Maint = schema === 'partial023_maint';
         const isPartial023 = schema === 'partial023';
         const isPartial024 = schema === 'partial024';
         const isPartial025 = schema === 'partial025';
+        const hasWorkflowCore = isComplete || isStagingPending || isPost022Pending;
         return result([{
-          f020: isComplete ? 4 : 0, f020_present: isPartial020 ? 1 : isComplete ? 4 : 0,
-          c020: isComplete ? (options.bad020ConstraintDefinition ? 3 : 4) : 0, c020_present: isPartial020 ? 1 : isComplete ? 4 : 0,
-          i020: isComplete && !options.bad020IndexPredicate, i020_present: isComplete,
-          table023: isComplete || isPartial023, columns023: isComplete ? 9 : isPartial023 ? 3 : 0,
-          foreign_keys023: isComplete ? (options.bad023ForeignKeyDefinition ? 3 : 4) : 0,
-          checks023: isComplete ? (options.bad023CheckDefinition ? 1 : 2) : 0,
-          primary_key023: isComplete && !options.bad023PrimaryKey, constraints023_total: isComplete ? 7 : isPartial023 ? 3 : 0,
-          unique_index023: isComplete && !options.bad023IndexPredicate, target_index023: isComplete,
-          unique_index023_present: isComplete || isPartial023, target_index023_present: isComplete || isPartial023,
-          permission023: isComplete, permission023_assignments: isComplete ? (options.bad023Permission ? 2 : 1) : 0, permission023_wrong_roles: Boolean(options.bad023Permission),
+          f020: hasWorkflowCore ? 4 : 0, f020_present: isPartial020 ? 1 : hasWorkflowCore ? 4 : 0,
+          c020: hasWorkflowCore ? (options.bad020ConstraintDefinition ? 3 : 4) : 0, c020_present: isPartial020 ? 1 : hasWorkflowCore ? 4 : 0,
+          i020: hasWorkflowCore && !options.bad020IndexPredicate, i020_present: hasWorkflowCore,
+          table023: hasWorkflowCore || isPartial023, columns023: hasWorkflowCore ? 9 : isPartial023 ? 3 : 0,
+          foreign_keys023: hasWorkflowCore ? (options.bad023ForeignKeyDefinition ? 3 : 4) : 0,
+          checks023: hasWorkflowCore ? (options.bad023CheckDefinition ? 1 : 2) : 0,
+          primary_key023: hasWorkflowCore && !options.bad023PrimaryKey, constraints023_total: hasWorkflowCore ? 7 : isPartial023 ? 3 : 0,
+          unique_index023: hasWorkflowCore && !options.bad023IndexPredicate, target_index023: hasWorkflowCore,
+          unique_index023_present: hasWorkflowCore || isPartial023, target_index023_present: hasWorkflowCore || isPartial023,
+          permission023: hasWorkflowCore, permission023_assignments: hasWorkflowCore ? (options.bad023Permission ? 2 : 1) : 0, permission023_wrong_roles: Boolean(options.bad023Permission),
           permission021: !options.bad021Permission, permission021_assignments: options.bad021Permission ? 0 : 1,
           broad_permission021: false,
-          table024: isComplete || isPartial024, manifest024: isComplete || isPartial024,
-          indexes024: isComplete ? 3 : 0, indexes024_present: isComplete ? 3 : isPartial024 ? 1 : 0,
-          columns024: isComplete ? 18 : isPartial024 ? 4 : 0, columns024_present: isComplete ? 18 : isPartial024 ? 4 : 0,
-          constraints024: isComplete ? 9 : isPartial024 ? 1 : 0,
-          constraints024_names: isComplete ? (options.bad024ConstraintName ? 8 : 9) : isPartial024 ? 1 : 0,
-          constraints024_exact: isComplete ? (options.bad024ConstraintName ? 8 : 9) : isPartial024 ? 1 : 0,
-          constraints024_total: isComplete ? 9 : isPartial024 ? 1 : 0,
-          manifest_fk024: isComplete,
-          fk025: true, nullable025: isComplete || isPartial025, set_null025: isComplete,
+          table024: hasWorkflowCore || isPartial024, manifest024: hasWorkflowCore || isPartial024,
+          indexes024: hasWorkflowCore ? 3 : 0, indexes024_present: hasWorkflowCore ? 3 : isPartial024 ? 1 : 0,
+          columns024: hasWorkflowCore ? 18 : isPartial024 ? 4 : 0, columns024_present: hasWorkflowCore ? 18 : isPartial024 ? 4 : 0,
+          constraints024: hasWorkflowCore ? 9 : isPartial024 ? 1 : 0,
+          constraints024_names: hasWorkflowCore ? (options.bad024ConstraintName ? 8 : 9) : isPartial024 ? 1 : 0,
+          constraints024_exact: hasWorkflowCore ? (options.bad024ConstraintName ? 8 : 9) : isPartial024 ? 1 : 0,
+          constraints024_total: hasWorkflowCore ? 9 : isPartial024 ? 1 : 0,
+          manifest_fk024: hasWorkflowCore,
+          fk025: true, nullable025: hasWorkflowCore || isPartial025, set_null025: hasWorkflowCore,
           restrict025: isEmpty, table025: true,
+          table022: isComplete || isPost022Pending || isPartial022,
+          index022: isComplete || isPost022Pending,
+          index022_present: isComplete || isPost022Pending || isPartial022,
+          hum_active_022: isComplete || isPost022Pending,
+          inactive_sources_022: isComplete || isPost022Pending ? 5 : 0,
+          table023_maint: isComplete || isPartial023Maint,
+          columns023_maint: isComplete ? 13 : isPartial023Maint ? 4 : 0,
+          constraints023_maint: isComplete ? 8 : isPartial023Maint ? 2 : 0,
+          row023_maint: isComplete,
         } as unknown as T]);
       }
       if (text.includes('INSERT INTO schema_migrations')) {
         applied.add(String(params?.[0]));
         return result<T>();
       }
-      if (text.includes('ALTER TABLE certificates')) {
+      if (text.includes('ALTER TABLE certificates') || text.includes('CREATE TABLE IF NOT EXISTS maintenance_mode_config')) {
         schema = 'complete';
         return result<T>();
       }
-      if (text.startsWith('-- Add durable') || text.startsWith('-- Durable, retryable manifest') || text.startsWith('-- Legacy institutional rows') || text.startsWith('CREATE TABLE IF NOT EXISTS department_correction_requests') || text.startsWith('CREATE TABLE account_deletion_jobs')) {
+      if (text.startsWith('-- Add durable') || text.startsWith('-- Consolidate the five Humanities') || text.startsWith('-- Durable, retryable manifest') || text.startsWith('-- Legacy institutional rows') || text.startsWith('CREATE TABLE IF NOT EXISTS department_correction_requests') || text.startsWith('CREATE TABLE account_deletion_jobs')) {
         return result<T>();
       }
       throw new Error(`Unexpected workflow migration SQL: ${text.slice(0, 90)}`);
@@ -117,7 +131,7 @@ describe('targeted workflow release migration runner', () => {
     await expect(runWorkflowReleaseMigrations(fake.pool)).resolves.toEqual([]);
   });
 
-  it.each(['partial020', 'partial023', 'partial024', 'partial025'] as const)(
+  it.each(['partial020', 'partial022', 'partial023_maint', 'partial023', 'partial024', 'partial025'] as const)(
     'refuses malformed %s schema before executing migration SQL', async (schema) => {
       const fake = fakePool({ schema });
       await expect(runWorkflowReleaseMigrations(fake.pool)).rejects.toBeInstanceOf(TargetedMigrationRefusedError);
@@ -125,6 +139,40 @@ describe('targeted workflow release migration runner', () => {
       expect(fake.rolledBack).toBe(true);
     },
   );
+
+  it('applies only 022 and 023_maintenance_mode when 020, 023_account_deletion, 024, and 025 are already applied (staging state)', async () => {
+    const fake = fakePool({
+      applied: [
+        '020_durable_file_storage.sql',
+        '023_account_deletion_and_department_corrections.sql',
+        '024_persistent_account_deletion_jobs.sql',
+        '025_detach_legacy_institutional_references.sql',
+      ],
+      schema: 'staging_pending_022_023maint',
+    });
+    const applied = await runWorkflowReleaseMigrations(fake.pool);
+    expect(applied).toEqual([
+      '022_humanities_department_restructure.sql',
+      '023_maintenance_mode.sql',
+    ]);
+    expect(fake.committed).toBe(true);
+  });
+
+  it('supports an already-applied 022_humanities_department_restructure.sql and applies pending 023_maintenance_mode.sql', async () => {
+    const fake = fakePool({
+      applied: [
+        '020_durable_file_storage.sql',
+        '022_humanities_department_restructure.sql',
+        '023_account_deletion_and_department_corrections.sql',
+        '024_persistent_account_deletion_jobs.sql',
+        '025_detach_legacy_institutional_references.sql',
+      ],
+      schema: 'post022_pending_023maint',
+    });
+    const applied = await runWorkflowReleaseMigrations(fake.pool);
+    expect(applied).toEqual(['023_maintenance_mode.sql']);
+    expect(fake.committed).toBe(true);
+  });
 
   it('refuses schema-complete but unledgered migrations and ledgered but incomplete schema', async () => {
     const unledgered = fakePool({ schema: 'complete' });

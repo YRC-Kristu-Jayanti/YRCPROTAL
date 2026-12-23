@@ -234,15 +234,18 @@ export async function runMigrations(db: DbPool, migrationsDir = getMigrationsDir
 
 export const WORKFLOW_RELEASE_MIGRATIONS = [
   '020_durable_file_storage.sql',
+  '022_humanities_department_restructure.sql',
+  '023_maintenance_mode.sql',
   '023_account_deletion_and_department_corrections.sql',
   '024_persistent_account_deletion_jobs.sql',
   '025_detach_legacy_institutional_references.sql',
 ] as const;
 
 /**
- * Targeted release runner for the deletion/correction workflow. It deliberately
- * never scans migration filenames, so the known production 005 filename
- * discrepancy cannot cause an unrelated migration to execute.
+ * Targeted release runner for the deletion/correction, Humanities restructure,
+ * and maintenance-mode workflow. It deliberately never scans migration filenames,
+ * so the known production/staging 005 filename discrepancy cannot cause an
+ * unrelated migration to execute.
  */
 export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = getMigrationsDir()): Promise<string[]> {
   const sqlByFile = new Map<string, string>();
@@ -261,6 +264,7 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
         '020_durable_file_storage.sql',
         '021_scoped_account_deletion_permission.sql',
         '022_humanities_department_restructure.sql',
+        '023_maintenance_mode.sql',
         '023_account_deletion_and_department_corrections.sql',
         '024_persistent_account_deletion_jobs.sql',
         '025_detach_legacy_institutional_references.sql',
@@ -270,7 +274,7 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
     for (const required of ['019_preserve_history_on_account_deletion.sql', '021_scoped_account_deletion_permission.sql']) {
       if (relevantCounts.get(required) !== 1) throw new TargetedMigrationRefusedError(`Required migration ${required} must appear exactly once in the ledger.`);
     }
-    if ([...relevantCounts.keys()].some((filename) => filename.startsWith('022_'))) {
+    if ([...relevantCounts.keys()].some((filename) => filename.startsWith('022_') && filename !== '022_humanities_department_restructure.sql')) {
       throw new TargetedMigrationRefusedError('Unexpected migration 022 is present in the ledger; verify the release branch and migration sequence manually.');
     }
     if ([...relevantCounts.values()].some((count) => count !== 1)) {
@@ -358,7 +362,18 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='certificates' AND column_name='volunteer_id' AND data_type='uuid' AND is_nullable='YES') AS nullable025,
         EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid=to_regclass('public.certificates') AND c.conname='certificates_volunteer_id_fkey' AND c.contype='f' AND c.confdeltype='n' AND c.convalidated AND pg_get_constraintdef(c.oid)='FOREIGN KEY (volunteer_id) REFERENCES volunteers(id) ON DELETE SET NULL') AS set_null025,
         EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid=to_regclass('public.certificates') AND c.conname='certificates_volunteer_id_fkey' AND c.contype='f' AND c.confdeltype='r' AND c.convalidated) AS restrict025,
-        to_regclass('public.certificates') IS NOT NULL AS table025
+        to_regclass('public.certificates') IS NOT NULL AS table025,
+
+        to_regclass('public.volunteer_department_migration_notices') IS NOT NULL AS table022,
+        EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass('public.idx_volunteer_department_migration_notices_pending') AND i.indrelid=to_regclass('public.volunteer_department_migration_notices') AND i.indisvalid AND i.indisready) AS index022,
+        to_regclass('public.idx_volunteer_department_migration_notices_pending') IS NOT NULL AS index022_present,
+        EXISTS (SELECT 1 FROM departments WHERE code='HUM' AND name='Humanities' AND status='ACTIVE') AS hum_active_022,
+        (SELECT COUNT(*)::int FROM departments WHERE code IN ('PSY','ENG','MEDIA','ECON','SSL') AND status='INACTIVE') AS inactive_sources_022,
+
+        to_regclass('public.maintenance_mode_config') IS NOT NULL AS table023_maint,
+        (SELECT COUNT(*)::int FROM information_schema.columns WHERE table_schema='public' AND table_name='maintenance_mode_config' AND column_name IN ('id','is_enabled','headline','description','footer','maintenance_reason','expected_return_at','enabled_by','enabled_at','disabled_by','disabled_at','updated_by','updated_at')) AS columns023_maint,
+        (SELECT COUNT(*)::int FROM pg_constraint c WHERE c.conrelid=to_regclass('public.maintenance_mode_config') AND c.convalidated AND c.contype IN ('p','f','c')) AS constraints023_maint,
+        COALESCE((SELECT EXISTS (SELECT 1 FROM maintenance_mode_config WHERE id = TRUE)), FALSE) AS row023_maint
     `;
     const inspectSchema = () => tx.query<{
       f020: number; f020_present: number; c020: number; c020_present: number; i020: boolean; i020_present: boolean;
@@ -367,6 +382,8 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
       permission023: boolean; permission023_assignments: number; permission023_wrong_roles: boolean; permission021: boolean; permission021_assignments: number; broad_permission021: boolean;
       table024: boolean; manifest024: boolean; indexes024: number; indexes024_present: number; columns024: number; columns024_present: number; constraints024: number; constraints024_names: number; constraints024_exact: number; constraints024_total: number; manifest_fk024: boolean;
       fk025: boolean; nullable025: boolean; set_null025: boolean; restrict025: boolean; table025: boolean;
+      table022: boolean; index022: boolean; index022_present: boolean; hum_active_022: boolean; inactive_sources_022: number;
+      table023_maint: boolean; columns023_maint: number; constraints023_maint: number; row023_maint: boolean;
     }>(schemaSql);
     const schema = await inspectSchema();
     const current = schema.rows[0];
@@ -384,10 +401,12 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
       entries.set(file, Boolean(result.rows[0]?.exists));
     }
     const states = [
-      { file: WORKFLOW_RELEASE_MIGRATIONS[0], complete: current.f020 === 4 && current.c020 === 4 && current.i020, empty: current.f020_present === 0 && current.c020_present === 0 && !current.i020_present },
-      { file: WORKFLOW_RELEASE_MIGRATIONS[1], complete: current.table023 && current.columns023 === 9 && current.foreign_keys023 === 4 && current.checks023 === 2 && current.primary_key023 && current.constraints023_total === 7 && current.unique_index023 && current.target_index023 && current.permission023 && current.permission023_assignments === 1 && !current.permission023_wrong_roles, empty: !current.table023 && !current.unique_index023_present && !current.target_index023_present && !current.permission023 },
-      { file: WORKFLOW_RELEASE_MIGRATIONS[2], complete: current.table024 && current.manifest024 && current.columns024 === 18 && current.constraints024 === 9 && current.constraints024_names === 9 && current.constraints024_exact === 9 && current.constraints024_total === 9 && current.manifest_fk024 && current.indexes024 === 3, empty: !current.table024 && !current.manifest024 && current.columns024_present === 0 && current.constraints024 === 0 && current.constraints024_names === 0 && current.constraints024_exact === 0 && current.constraints024_total === 0 && !current.manifest_fk024 && current.indexes024_present === 0 },
-      { file: WORKFLOW_RELEASE_MIGRATIONS[3], complete: current.table025 && current.fk025 && current.nullable025 && current.set_null025, empty: current.table025 && current.fk025 && !current.nullable025 && current.restrict025 },
+      { file: '020_durable_file_storage.sql', complete: current.f020 === 4 && current.c020 === 4 && current.i020, empty: current.f020_present === 0 && current.c020_present === 0 && !current.i020_present },
+      { file: '022_humanities_department_restructure.sql', complete: current.table022 && current.index022 && current.hum_active_022 && current.inactive_sources_022 === 5, empty: !current.table022 && !current.index022_present && current.inactive_sources_022 === 0 },
+      { file: '023_maintenance_mode.sql', complete: current.table023_maint && current.columns023_maint === 13 && current.constraints023_maint === 8 && current.row023_maint, empty: !current.table023_maint },
+      { file: '023_account_deletion_and_department_corrections.sql', complete: current.table023 && current.columns023 === 9 && current.foreign_keys023 === 4 && current.checks023 === 2 && current.primary_key023 && current.constraints023_total === 7 && current.unique_index023 && current.target_index023 && current.permission023 && current.permission023_assignments === 1 && !current.permission023_wrong_roles, empty: !current.table023 && !current.unique_index023_present && !current.target_index023_present && !current.permission023 },
+      { file: '024_persistent_account_deletion_jobs.sql', complete: current.table024 && current.manifest024 && current.columns024 === 18 && current.constraints024 === 9 && current.constraints024_names === 9 && current.constraints024_exact === 9 && current.constraints024_total === 9 && current.manifest_fk024 && current.indexes024 === 3, empty: !current.table024 && !current.manifest024 && current.columns024_present === 0 && current.constraints024 === 0 && current.constraints024_names === 0 && current.constraints024_exact === 0 && current.constraints024_total === 0 && !current.manifest_fk024 && current.indexes024_present === 0 },
+      { file: '025_detach_legacy_institutional_references.sql', complete: current.table025 && current.fk025 && current.nullable025 && current.set_null025, empty: current.table025 && current.fk025 && !current.nullable025 && current.restrict025 },
     ];
     for (const state of states) {
       const isApplied = entries.get(state.file)!;
@@ -406,6 +425,8 @@ export async function runWorkflowReleaseMigrations(db: DbPool, migrationsDir = g
     }
     const postflight = (await inspectSchema()).rows[0];
     if (!postflight || postflight.f020 !== 4 || postflight.c020 !== 4 || !postflight.i020 || !postflight.permission021 || postflight.permission021_assignments !== 1 || postflight.broad_permission021
+      || !postflight.table022 || !postflight.index022 || !postflight.hum_active_022 || postflight.inactive_sources_022 !== 5
+      || !postflight.table023_maint || postflight.columns023_maint !== 13 || postflight.constraints023_maint !== 8 || !postflight.row023_maint
       || !postflight.table023 || postflight.columns023 !== 9 || postflight.foreign_keys023 !== 4 || postflight.checks023 !== 2 || !postflight.primary_key023 || postflight.constraints023_total !== 7 || !postflight.unique_index023 || !postflight.target_index023 || !postflight.permission023 || postflight.permission023_assignments !== 1 || postflight.permission023_wrong_roles
       || !postflight.table024 || !postflight.manifest024 || postflight.columns024 !== 18 || postflight.constraints024 !== 9 || postflight.constraints024_names !== 9 || postflight.constraints024_exact !== 9 || postflight.constraints024_total !== 9 || !postflight.manifest_fk024 || postflight.indexes024 !== 3
       || !postflight.table025 || !postflight.fk025 || !postflight.nullable025 || !postflight.set_null025) {

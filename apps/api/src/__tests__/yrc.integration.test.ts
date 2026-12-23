@@ -153,8 +153,14 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.body.data.databaseSchema).toBe('025_detach_legacy_institutional_references.sql');
   });
 
-  it('1a. Workflow migration runner refuses to cross the separately managed Humanities migration', async () => {
-    await expect(runWorkflowReleaseMigrations(db)).rejects.toThrow(/Unexpected migration 022/);
+  it('1a. Workflow migration runner verifies complete 020–025 schema (including 022 and both 023s) and rejects unknown 022 entries', async () => {
+    await expect(runWorkflowReleaseMigrations(db)).resolves.toEqual([]);
+    await db.query(`INSERT INTO schema_migrations (filename) VALUES ('022_unexpected_restructure.sql')`);
+    try {
+      await expect(runWorkflowReleaseMigrations(db)).rejects.toThrow(/Unexpected migration 022/);
+    } finally {
+      await db.query(`DELETE FROM schema_migrations WHERE filename = '022_unexpected_restructure.sql'`);
+    }
   });
 
   it('1b. Health check blocks deployment while durable file metadata or maintenance migration is missing', async () => {

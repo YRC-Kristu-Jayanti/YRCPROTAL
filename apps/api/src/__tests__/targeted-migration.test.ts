@@ -80,6 +80,8 @@ describe('targeted account-deletion migration runner', () => {
   it('keeps the workflow release migration list explicit and excludes unrelated legacy 005 plus already-verified 019 and 021', () => {
     expect(WORKFLOW_RELEASE_MIGRATIONS).toEqual([
       '020_durable_file_storage.sql',
+      '022_humanities_department_restructure.sql',
+      '023_maintenance_mode.sql',
       '023_account_deletion_and_department_corrections.sql',
       '024_persistent_account_deletion_jobs.sql',
       '025_detach_legacy_institutional_references.sql',
