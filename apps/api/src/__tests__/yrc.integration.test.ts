@@ -1,15 +1,17 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import serverless from 'serverless-http';
+import request from 'supertest';
+import type { QueryResultRow } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
-import type { DbPool } from '../db/client.js';
-import { getMigrationsDir, runMigrations } from '../db/migrate.js';
+import type { DbClient, DbPool } from '../db/client.js';
+import { getMigrationsDir, runMigrations, runWorkflowReleaseMigrations } from '../db/migrate.js';
 import { seedInstitution } from '../db/seed.js';
 import { signAccessToken, signRefreshToken } from '../utils/crypto.js';
+import { LocalFilesystemStorageService, sha256Hex, type StorageService } from '../services/storage.service.js';
 import { createTestPglitePool } from './pglite-adapter.js';
 
 interface TestResponse {
@@ -21,7 +23,6 @@ interface TestResponse {
 
 function createInProcessClient(app: ReturnType<typeof createApp>) {
   const handler = serverless(app);
-  const loginPasswords = new Map<string, string>();
 
   async function send(
     method: string,
@@ -82,20 +83,12 @@ function createInProcessClient(app: ReturnType<typeof createApp>) {
     get: (path: string, token?: string) => send('GET', path, { token }),
     post: async (path: string, body?: unknown, token?: string, headers?: Record<string, string>) => {
       const response = await send('POST', path, { body, token, headers });
-      if (path === '/api/v1/auth/login' && response.body?.data?.accessToken && typeof (body as { password?: unknown })?.password === 'string') {
-        loginPasswords.set(response.body.data.accessToken, (body as { password: string }).password);
-      }
       return response;
     },
     patch: (path: string, body?: unknown, token?: string) => send('PATCH', path, { body, token }),
-    delete: (path: string, token?: string, currentPassword?: string) => send('DELETE', path, {
+    delete: (path: string, token?: string, operationId?: string) => send('DELETE', path, {
       token,
-      ...(path.startsWith('/api/v1/users/') ? {
-        body: {
-          reason: 'Disposable account governance regression test.',
-          currentPassword: currentPassword ?? loginPasswords.get(token ?? '') ?? 'test-only-password-123',
-        },
-      } : {}),
+      headers: operationId ? { 'Idempotency-Key': operationId } : undefined,
     }),
     deleteWithoutBody: (path: string, token?: string) => send('DELETE', path, { token }),
     deleteWithBody: (path: string, body: unknown, token?: string) => send('DELETE', path, { token, body }),
@@ -135,18 +128,21 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
   let sharedEventId = '';
   let secondEventId = '';
   let attendanceIdToRevoke = '';
-  let certificateFixtureDir: string | undefined;
+  let deletionStorageDir: string | undefined;
+  let deletionStorageService: LocalFilesystemStorageService;
 
   beforeAll(async () => {
     db = await createTestPglitePool();
     await seedInstitution(db);
-    const app = createApp(db, { disableRateLimit: true });
+    deletionStorageDir = await mkdtemp(path.join(tmpdir(), 'yrc-account-deletion-storage-'));
+    deletionStorageService = new LocalFilesystemStorageService(deletionStorageDir);
+    const app = createApp(db, { disableRateLimit: true, storageService: deletionStorageService });
     client = createInProcessClient(app);
   });
 
   afterAll(async () => {
     await db.close();
-    if (certificateFixtureDir) await rm(certificateFixtureDir, { recursive: true, force: true });
+    if (deletionStorageDir) await rm(deletionStorageDir, { recursive: true, force: true });
   });
 
   it('1. Health check confirms Kristu Jayanti University (KJU), Bengaluru identity', async () => {
@@ -155,6 +151,10 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
     expect(res.body.data.databaseSchema).toBe('020_durable_file_storage.sql');
+  });
+
+  it('1a. Workflow migration runner accepts the exact applied PostgreSQL catalog definitions', async () => {
+    await expect(runWorkflowReleaseMigrations(db)).resolves.toEqual([]);
   });
 
   it('1b. Health check blocks deployment while durable file metadata migration is missing', async () => {
@@ -255,7 +255,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const custom = await db.query<{ id: string }>(
       `INSERT INTO departments (code, name, status) VALUES ('CSTD', 'Custom Computational Studies', 'ACTIVE') RETURNING id`,
     );
-    const user = await db.query<{ id: string }>(
+    const user = await db.query<{ id: string; token_version: number }>(
       `SELECT id FROM users WHERE email = 'admin.test@example.invalid'`,
     );
     const role = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'DEPARTMENT_ADMIN'`);
@@ -1250,7 +1250,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect((await client.get('/api/v1/batches', superAdminToken)).body.data.batches.find((b: any) => b.id === batch2026Id).currentSemester.semester_number).toBe(4);
   });
 
-  it('8b. Empty semester slots and history-free volunteer profiles can be removed safely', async () => {
+  it('8b. Empty semester slots and history-free volunteer profiles can be deleted without weakening safeguards', async () => {
     const newBatch = await client.post('/api/v1/batches', {
       batchCode: `2099-${Date.now()}`,
       name: 'Temporary Slot Deletion Batch',
@@ -1431,7 +1431,355 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(deletedVolunteerAccount.body.message).toContain('permanently deleted');
   });
 
-  it('8b2. User account operations preserve linked contact cards and retained volunteer profiles', async () => {
+  it('8b0. Storage failure leaves a durable deletion job, suspends access, and retries only pending objects', async () => {
+    const created = await client.post('/api/v1/users', {
+      email: `storage-retry-${Date.now()}@example.test`, fullName: 'Storage Retry Fixture', password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    const storageKey = `events/${randomUUID()}`;
+    const storageBytes = Buffer.from('disposable retry fixture bytes');
+    await deletionStorageService.put(storageKey, storageBytes, 'application/pdf', sha256Hex(storageBytes));
+    const file = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name,stored_name,mime_type,size_bytes,storage_path,entity_type,uploaded_by,storage_provider,storage_key,sha256,storage_status)
+       VALUES ('retry.pdf',$1,'application/pdf',$2,$3,'staff_document',$4,'local',$5,$6,'READY') RETURNING id`,
+      [`retry-${Date.now()}.pdf`, storageBytes.length, `object://local/${storageKey}`, created.body.data.id, storageKey, sha256Hex(storageBytes)],
+    );
+    const originalDelete = deletionStorageService.delete.bind(deletionStorageService);
+    deletionStorageService.delete = async () => { throw new Error('simulated local object-store outage'); };
+    try {
+      const failed = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+      expect(failed.status).toBe(503);
+      expect(failed.body.error.code).toBe('USER_DELETION_PENDING');
+      expect((await db.query<{ status: string }>('SELECT status FROM users WHERE id=$1', [created.body.data.id])).rows[0].status).toBe('SUSPENDED');
+      const job = await db.query<{ id: string; status: string }>("SELECT id, status FROM account_deletion_jobs WHERE target_user_id=$1", [created.body.data.id]);
+      expect(job.rows).toHaveLength(1);
+      expect(job.rows[0].status).toBe('CLEANUP_PENDING');
+      expect((await db.query<{ state: string; attempt_count: number; last_error: string }>(
+        'SELECT state, attempt_count, last_error FROM account_deletion_file_manifest WHERE job_id=$1 AND file_id=$2', [job.rows[0].id, file.rows[0].id],
+      )).rows[0]).toMatchObject({ state: 'PENDING', attempt_count: 1, last_error: 'STORAGE_DELETE_FAILED' });
+      expect((await client.post('/api/v1/auth/refresh', {}, undefined, { cookie: `yrc_refresh_token=${signRefreshToken(created.body.data.id, 1)}` })).status).toBe(401);
+      expect((await db.query('SELECT id FROM uploaded_files WHERE id=$1', [file.rows[0].id])).rows).toHaveLength(1);
+    } finally {
+      deletionStorageService.delete = originalDelete;
+    }
+    // Recreate the application instance to prove that the database job is
+    // sufficient for recovery, then race two retries against the same job.
+    const restartedClient = createInProcessClient(createApp(db, { disableRateLimit: true, storageService: deletionStorageService }));
+    const concurrentRetries = await Promise.all([
+      restartedClient.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken),
+      restartedClient.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken),
+    ]);
+    expect(concurrentRetries.every((result) => result.status === 200
+      || (result.status === 503 && result.body.error.code === 'DELETION_CLEANUP_IN_PROGRESS'))).toBe(true);
+    expect(concurrentRetries.some((result) => result.status === 200)).toBe(true);
+    if (concurrentRetries.some((result) => result.status === 503)) {
+      expect((await restartedClient.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken)).status).toBe(200);
+    }
+    expect((await db.query('SELECT id FROM users WHERE id=$1', [created.body.data.id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id=$1', [file.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query<{ status: string }>("SELECT status FROM account_deletion_jobs WHERE target_user_id=$1", [created.body.data.id])).rows[0].status).toBe('COMPLETED');
+    expect((await db.query<{ state: string; attempt_count: number; last_error: string | null }>(
+      'SELECT state, attempt_count, last_error FROM account_deletion_file_manifest WHERE file_id=$1', [file.rows[0].id],
+    )).rows[0]).toEqual({ state: 'DELETED', attempt_count: 2, last_error: null });
+  });
+
+  it('8b0b. Missing legacy file bytes block first cleanup and a retry can finish after recovery', async () => {
+    const created = await client.post('/api/v1/users', {
+      email: `legacy-retry-${Date.now()}@example.test`, fullName: 'Legacy Retry Fixture', password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(created.status).toBe(201);
+    const legacyPath = path.join(deletionStorageDir!, 'legacy', `recover-${randomUUID()}.pdf`);
+    const file = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name,stored_name,mime_type,size_bytes,storage_path,entity_type,uploaded_by)
+       VALUES ('legacy.pdf',$1,'application/pdf',1,$2,'staff_document',$3) RETURNING id`,
+      [`legacy-${randomUUID()}.pdf`, legacyPath, created.body.data.id],
+    );
+
+    const blocked = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+    expect(blocked.status).toBe(503);
+    expect(blocked.body.error.code).toBe('USER_DELETION_PENDING');
+    expect((await db.query<{ status: string }>('SELECT status FROM users WHERE id=$1', [created.body.data.id])).rows[0].status).toBe('SUSPENDED');
+    expect((await db.query<{ state: string; attempt_count: number; last_error: string }>(
+      'SELECT state, attempt_count, last_error FROM account_deletion_file_manifest WHERE file_id=$1', [file.rows[0].id],
+    )).rows[0]).toMatchObject({ state: 'PENDING', attempt_count: 0, last_error: 'LEGACY_FILE_NOT_FOUND' });
+
+    const stillMissing = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+    expect(stillMissing.status).toBe(503);
+    expect(stillMissing.body.error.code).toBe('USER_DELETION_PENDING');
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id=$1', [file.rows[0].id])).rows).toHaveLength(1);
+
+    await mkdir(path.dirname(legacyPath), { recursive: true });
+    await writeFile(legacyPath, Buffer.from('recovered disposable legacy bytes'));
+    const retried = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+    expect(retried.status).toBe(200);
+    expect((await db.query('SELECT id FROM users WHERE id=$1', [created.body.data.id])).rows).toHaveLength(0);
+    expect((await db.query<{ state: string; attempt_count: number }>(
+      'SELECT state, attempt_count FROM account_deletion_file_manifest WHERE file_id=$1', [file.rows[0].id],
+    )).rows[0]).toEqual({ state: 'DELETED', attempt_count: 1 });
+  });
+
+  it('8b0c. A restarted deletion resumes when a legacy object was removed before manifest finalization', async () => {
+    const created = await client.post('/api/v1/users', {
+      email: `legacy-crash-${Date.now()}@example.test`, fullName: 'Legacy Crash Recovery Fixture', password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(created.status).toBe(201);
+    const legacyPath = path.join(deletionStorageDir!, 'legacy', `crash-${randomUUID()}.pdf`);
+    await mkdir(path.dirname(legacyPath), { recursive: true });
+    await writeFile(legacyPath, Buffer.from('legacy disposable bytes'));
+    const file = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name,stored_name,mime_type,size_bytes,storage_path,entity_type,uploaded_by)
+       VALUES ('legacy-crash.pdf',$1,'application/pdf',1,$2,'staff_document',$3) RETURNING id`,
+      [`legacy-crash-${randomUUID()}.pdf`, legacyPath, created.body.data.id],
+    );
+    const originalDeleteLegacy = deletionStorageService.deleteLegacy.bind(deletionStorageService);
+    deletionStorageService.deleteLegacy = async (storagePath, allowMissing) => {
+      await originalDeleteLegacy(storagePath, allowMissing);
+      throw new Error('simulated process loss after object removal');
+    };
+    try {
+      const interrupted = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+      expect(interrupted.status).toBe(503);
+      await expect(readFile(legacyPath)).rejects.toThrow();
+      expect((await db.query<{ attempt_count: number; last_error: string | null }>(
+        'SELECT attempt_count,last_error FROM account_deletion_file_manifest WHERE file_id=$1', [file.rows[0].id],
+      )).rows[0]).toEqual({ attempt_count: 1, last_error: 'STORAGE_DELETE_FAILED' });
+    } finally {
+      deletionStorageService.deleteLegacy = originalDeleteLegacy;
+    }
+    const restarted = createInProcessClient(createApp(db, { disableRateLimit: true, storageService: deletionStorageService }));
+    const resumed = await restarted.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+    expect(resumed.status).toBe(200);
+    expect((await db.query('SELECT id FROM users WHERE id=$1', [created.body.data.id])).rows).toHaveLength(0);
+    expect((await db.query<{ state: string }>('SELECT state FROM account_deletion_file_manifest WHERE file_id=$1', [file.rows[0].id])).rows[0].state).toBe('DELETED');
+  });
+
+  it('8b0a. Refuses file cleanup when the recorded provider differs from the configured provider', async () => {
+    const created = await client.post('/api/v1/users', {
+      email: `provider-mismatch-${Date.now()}@example.test`, fullName: 'Provider Mismatch Fixture', password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    expect(created.status).toBe(201);
+    const key = `events/${randomUUID()}`;
+    const bytes = Buffer.from('provider mismatch fixture');
+    await deletionStorageService.put(key, bytes, 'application/octet-stream', sha256Hex(bytes));
+    const file = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name,stored_name,mime_type,size_bytes,storage_path,entity_type,uploaded_by,storage_provider,storage_key,sha256,storage_status)
+       VALUES ('mismatch.bin',$1,'application/octet-stream',$2,$3,'private_upload',$4,'neon',$5,$6,'READY') RETURNING id`,
+      [`mismatch-${randomUUID()}.bin`, bytes.length, `object://neon/${key}`, created.body.data.id, key, sha256Hex(bytes)],
+    );
+    const refused = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+    expect(refused.status).toBe(503);
+    expect(refused.body.error.code).toBe('USER_DELETION_PENDING');
+    expect((await db.query<{ status: string }>('SELECT status FROM users WHERE id=$1', [created.body.data.id])).rows[0].status).toBe('SUSPENDED');
+    expect(await deletionStorageService.get(key)).toEqual(bytes);
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id=$1', [file.rows[0].id])).rows).toHaveLength(1);
+    await deletionStorageService.delete(key);
+    await db.query('DELETE FROM account_deletion_jobs WHERE target_user_id=$1', [created.body.data.id]);
+    await db.query('DELETE FROM uploaded_files WHERE id=$1', [file.rows[0].id]);
+    await db.query('DELETE FROM users WHERE id=$1', [created.body.data.id]);
+  });
+
+  it('8b1. Department correction requests are decided only by the receiving department leader', async () => {
+    const stamp = Date.now();
+    const createLeader = async (departmentId: string, prefix: string, roleCode = 'DEPARTMENT_LEADER') => {
+      const user = await client.post('/api/v1/users', {
+        email: `${prefix}-${stamp}@example.test`, fullName: `${prefix} Leader`, password: 'Password@123',
+        roleCode, departmentId,
+      }, superAdminToken);
+      const login = await client.post('/api/v1/auth/login', { email: `${prefix}-${stamp}@example.test`, password: 'Password@123' });
+      return { id: user.body.data.id as string, token: login.body.data.accessToken as string };
+    };
+    const receivingLeader = await createLeader(csDeptId, 'correction-cs-leader');
+    const unrelatedLeader = await createLeader(commDeptId, 'correction-comm-leader');
+    const volunteerRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'VOLUNTEER'`);
+    const user = await db.query<{ id: string; token_version: number }>(
+      `INSERT INTO users (email,password_hash,full_name,role_id) VALUES ($1,'test-hash','Correction Fixture',$2) RETURNING id, token_version`,
+      [`correction-volunteer-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    const volunteer = await db.query<{ id: string }>(
+      `INSERT INTO volunteers (user_id,full_name,registration_number,department_id,course,batch_id,current_semester_id,email,mobile_number,qr_token)
+       VALUES ($1,'Correction Fixture',$2,$3,'BCA',$4,$5,$6,'9000012121',$7) RETURNING id`,
+      [user.rows[0].id, `CORR${stamp}`, commDeptId, batch2026Id, sem1Id, `correction-volunteer-${stamp}@example.test`, `correction-qr-${stamp}`],
+    );
+    const access = signAccessToken(user.rows[0].id, user.rows[0].token_version);
+    const requested = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: csDeptId }, access);
+    expect(requested.status, JSON.stringify(requested.body)).toBe(201);
+    // General department membership through a Joint Secretary assignment must
+    // not make this account an authorised receiving Department Leader.
+    const secretaryRole = await db.query<{ id: string }>("SELECT id FROM roles WHERE code='JOINT_SECRETARY'");
+    await db.query(
+      `INSERT INTO department_assignments (user_id, department_id, role_id, is_active)
+       VALUES ($1, $2, $3, TRUE) ON CONFLICT (user_id, department_id, role_id) DO UPDATE SET is_active=TRUE`,
+      [unrelatedLeader.id, csDeptId, secretaryRole.rows[0].id],
+    );
+    expect((await db.query<{ department_id: string }>('SELECT department_id FROM volunteers WHERE id=$1', [volunteer.rows[0].id])).rows[0].department_id).toBe(commDeptId);
+    expect((await client.get(`/api/v1/volunteers?departmentId=${commDeptId}`, unrelatedLeader.token)).body.data)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: volunteer.rows[0].id })]));
+    const duplicate = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: csDeptId }, access);
+    expect(duplicate.status).toBe(409);
+    expect((await client.get('/api/v1/volunteers/department-corrections/inbox', superAdminToken)).body.data)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: requested.body.data.id })]));
+    expect((await client.get('/api/v1/volunteers/department-corrections/inbox', unrelatedLeader.token)).body.data)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ id: requested.body.data.id })]));
+    const forbiddenDecision = await client.post(`/api/v1/volunteers/department-corrections/${requested.body.data.id}/decision`, { decision: 'APPROVED' }, unrelatedLeader.token);
+    expect(forbiddenDecision.status).toBe(403);
+    expect((await client.get('/api/v1/volunteers/department-corrections/inbox', receivingLeader.token)).body.data)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ volunteer_id: volunteer.rows[0].id, requested_department_id: csDeptId })]));
+    const approved = await client.post(`/api/v1/volunteers/department-corrections/${requested.body.data.id}/decision`, { decision: 'APPROVED' }, receivingLeader.token);
+    expect(approved.status).toBe(200);
+    expect((await db.query<{ department_id: string }>('SELECT department_id FROM volunteers WHERE id=$1', [volunteer.rows[0].id])).rows[0].department_id).toBe(csDeptId);
+    expect((await client.get(`/api/v1/volunteers?departmentId=${csDeptId}`, receivingLeader.token)).body.data)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: volunteer.rows[0].id })]));
+    const receivingSecretary = await createLeader(csDeptId, 'correction-cs-secretary', 'JOINT_SECRETARY');
+    expect((await client.get(`/api/v1/volunteers?departmentId=${csDeptId}`, receivingSecretary.token)).body.data)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: volunteer.rows[0].id })]));
+    const previousScope = await client.get(`/api/v1/volunteers?departmentId=${commDeptId}`, unrelatedLeader.token);
+    expect(previousScope.body.data.some((row: { id: string }) => row.id === volunteer.rows[0].id)).toBe(false);
+    const previousSecretary = await createLeader(commDeptId, 'correction-comm-secretary', 'JOINT_SECRETARY');
+    const secretaryPreviousScope = await client.get(`/api/v1/volunteers?departmentId=${commDeptId}`, previousSecretary.token);
+    expect(secretaryPreviousScope.body.data.some((row: { id: string }) => row.id === volunteer.rows[0].id)).toBe(false);
+    expect((await db.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM notifications WHERE user_id=$1', [user.rows[0].id])).rows[0].count).toBe('1');
+
+    const caDept = await db.query<{ id: string }>("SELECT id FROM departments WHERE code='CA'");
+    const cstdReceivingLeader = await createLeader(csDeptId, 'correction-shared-cstd');
+    const caReceivingLeader = await createLeader(caDept.rows[0].id, 'correction-shared-ca');
+    const sharedVolunteer = await db.query<{ id: string; token_version: number }>(
+      `INSERT INTO users (email,password_hash,full_name,role_id) VALUES ($1,'test-hash','Shared Request Fixture',$2) RETURNING id,token_version`,
+      [`correction-shared-volunteer-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    const sharedVolunteerProfile = await db.query<{ id: string }>(
+      `INSERT INTO volunteers (user_id,full_name,registration_number,department_id,course,batch_id,current_semester_id,email,mobile_number,qr_token)
+       VALUES ($1,'Shared Request Fixture',$2,$3,'BCA',$4,$5,$6,'9000012199',$7) RETURNING id`,
+      [sharedVolunteer.rows[0].id, `CORRSH${stamp}`, commDeptId, batch2026Id, sem1Id, `correction-shared-volunteer-${stamp}@example.test`, `correction-shared-qr-${stamp}`],
+    );
+    const sharedRequest = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: caDept.rows[0].id }, signAccessToken(sharedVolunteer.rows[0].id, sharedVolunteer.rows[0].token_version));
+    expect(sharedRequest.status).toBe(201);
+    expect((await db.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM notifications WHERE title = \'Department correction request\' AND user_id = ANY($1::uuid[])', [[cstdReceivingLeader.id, caReceivingLeader.id]])).rows[0].count).toBe('2');
+    expect((await client.get('/api/v1/volunteers/department-corrections/inbox', cstdReceivingLeader.token)).body.data)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: sharedRequest.body.data.id })]));
+    const sharedApproval = await client.post(`/api/v1/volunteers/department-corrections/${sharedRequest.body.data.id}/decision`, { decision: 'APPROVED' }, cstdReceivingLeader.token);
+    expect(sharedApproval.status).toBe(200);
+    expect((await db.query<{ department_id: string }>('SELECT department_id FROM volunteers WHERE id=$1', [sharedVolunteerProfile.rows[0].id])).rows[0].department_id).toBe(caDept.rows[0].id);
+
+    const secondUser = await db.query<{ id: string; token_version: number }>(
+      `INSERT INTO users (email,password_hash,full_name,role_id) VALUES ($1,'test-hash','Reject Fixture',$2) RETURNING id,token_version`,
+      [`correction-reject-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO volunteers (user_id,full_name,registration_number,department_id,course,batch_id,current_semester_id,email,mobile_number,qr_token)
+       VALUES ($1,'Reject Fixture',$2,$3,'BCA',$4,$5,$6,'9000012122',$7)`,
+      [secondUser.rows[0].id, `CORRREJ${stamp}`, csDeptId, batch2026Id, sem1Id, `correction-reject-${stamp}@example.test`, `correction-reject-qr-${stamp}`],
+    );
+    const secondVolunteer = await db.query<{ id: string }>('SELECT id FROM volunteers WHERE user_id=$1', [secondUser.rows[0].id]);
+    const secondRequest = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: commDeptId }, signAccessToken(secondUser.rows[0].id, secondUser.rows[0].token_version));
+    expect(secondRequest.status).toBe(201);
+    const rejected = await client.post(`/api/v1/volunteers/department-corrections/${secondRequest.body.data.id}/decision`, { decision: 'REJECTED', message: 'The request did not include a valid reason.' }, unrelatedLeader.token);
+    expect(rejected.status).toBe(200);
+    expect((await db.query<{ department_id: string }>('SELECT department_id FROM volunteers WHERE id=$1', [secondVolunteer.rows[0].id])).rows[0].department_id).toBe(csDeptId);
+
+    const thirdUser = await db.query<{ id: string; token_version: number }>(
+      `INSERT INTO users (email,password_hash,full_name,role_id) VALUES ($1,'test-hash','Concurrent Fixture',$2) RETURNING id,token_version`,
+      [`correction-concurrent-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    await db.query(
+      `INSERT INTO volunteers (user_id,full_name,registration_number,department_id,course,batch_id,current_semester_id,email,mobile_number,qr_token)
+       VALUES ($1,'Concurrent Fixture',$2,$3,'BCA',$4,$5,$6,'9000012123',$7)`,
+      [thirdUser.rows[0].id, `CORRCON${stamp}`, csDeptId, batch2026Id, sem1Id, `correction-concurrent-${stamp}@example.test`, `correction-concurrent-qr-${stamp}`],
+    );
+    const concurrentRequest = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: commDeptId }, signAccessToken(thirdUser.rows[0].id, thirdUser.rows[0].token_version));
+    const anotherReceivingLeader = await createLeader(commDeptId, 'correction-comm-leader-2');
+    const concurrentDecisions = await Promise.all([
+      client.post(`/api/v1/volunteers/department-corrections/${concurrentRequest.body.data.id}/decision`, { decision: 'APPROVED' }, unrelatedLeader.token),
+      client.post(`/api/v1/volunteers/department-corrections/${concurrentRequest.body.data.id}/decision`, { decision: 'REJECTED' }, anotherReceivingLeader.token),
+    ]);
+    expect(concurrentDecisions.map((result) => result.status).sort()).toEqual([200, 409]);
+    const finalCorrection = await db.query<{ status: string; decided_by: string }>(
+      'SELECT status,decided_by FROM department_correction_requests WHERE id=$1', [concurrentRequest.body.data.id],
+    );
+    expect(['APPROVED', 'REJECTED']).toContain(finalCorrection.rows[0].status);
+    expect([unrelatedLeader.id, anotherReceivingLeader.id]).toContain(finalCorrection.rows[0].decided_by);
+  });
+
+  it('8b1a. Notification failures roll back correction submission and approval; deactivation closes pending requests', async () => {
+    const stamp = Date.now();
+    const volunteerRole = await db.query<{ id: string }>("SELECT id FROM roles WHERE code='VOLUNTEER'");
+    const newDept = await db.query<{ id: string }>(
+      `INSERT INTO departments (code, name, status) VALUES ($1, $2, 'ACTIVE') RETURNING id`,
+      [`TEST${stamp}`.slice(0, 20), `Correction Deactivation ${stamp}`],
+    );
+    const newDeptLeader = await client.post('/api/v1/users', {
+      email: `correction-deactivation-leader-${stamp}@example.test`, fullName: 'Deactivation Leader', password: 'Password@123',
+      roleCode: 'DEPARTMENT_LEADER', departmentId: newDept.rows[0].id,
+    }, superAdminToken);
+    expect(newDeptLeader.status).toBe(201);
+    const makeVolunteer = async (tag: string, departmentId: string) => {
+      const user = await db.query<{ id: string; token_version: number }>(
+        `INSERT INTO users (email,password_hash,full_name,role_id) VALUES ($1,'test-hash',$2,$3) RETURNING id,token_version`,
+        [`correction-failure-${tag}-${stamp}@example.test`, tag, volunteerRole.rows[0].id],
+      );
+      const volunteer = await db.query<{ id: string }>(
+        `INSERT INTO volunteers (user_id,full_name,registration_number,department_id,course,batch_id,current_semester_id,email,mobile_number,qr_token)
+         VALUES ($1,$2,$3,$4,'BCA',$5,$6,$7,'9000012999',$8) RETURNING id`,
+        [user.rows[0].id, tag, `CF${tag}${stamp}`.slice(0, 50), departmentId, batch2026Id, sem1Id, `correction-failure-${tag}-${stamp}@example.test`, `correction-failure-qr-${tag}-${stamp}`],
+      );
+      return { user: user.rows[0], volunteerId: volunteer.rows[0].id };
+    };
+    await db.query(`CREATE FUNCTION fail_test_correction_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.title = 'Department correction request' THEN RAISE EXCEPTION 'simulated notification failure'; END IF; RETURN NEW; END $$`);
+    await db.query('CREATE TRIGGER fail_test_correction_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION fail_test_correction_notice()');
+    try {
+      const first = await makeVolunteer('submission', commDeptId);
+      const failedSubmission = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: csDeptId }, signAccessToken(first.user.id, first.user.token_version));
+      expect(failedSubmission.status).toBe(500);
+      expect((await db.query('SELECT id FROM department_correction_requests WHERE volunteer_id=$1', [first.volunteerId])).rows).toHaveLength(0);
+
+    } finally {
+      await db.query('DROP TRIGGER fail_test_correction_notice ON notifications');
+      await db.query('DROP FUNCTION fail_test_correction_notice()');
+    }
+
+    const approvalVolunteer = await makeVolunteer('approval', csDeptId);
+    const approvalRequest = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: commDeptId }, signAccessToken(approvalVolunteer.user.id, approvalVolunteer.user.token_version));
+    expect(approvalRequest.status).toBe(201);
+    await db.query(`CREATE FUNCTION fail_test_correction_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.title = 'Department correction approved' THEN RAISE EXCEPTION 'simulated notification failure'; END IF; RETURN NEW; END $$`);
+    await db.query('CREATE TRIGGER fail_test_correction_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION fail_test_correction_notice()');
+    try {
+      const receivingLeader = await client.post('/api/v1/users', {
+        email: `correction-notification-leader-${stamp}@example.test`, fullName: 'Notification Leader', password: 'Password@123',
+        roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+      }, superAdminToken);
+      const login = await client.post('/api/v1/auth/login', { email: `correction-notification-leader-${stamp}@example.test`, password: 'Password@123' });
+      const failedDecision = await client.post(`/api/v1/volunteers/department-corrections/${approvalRequest.body.data.id}/decision`, { decision: 'APPROVED' }, login.body.data.accessToken);
+      expect(failedDecision.status).toBe(500);
+      expect((await db.query<{ status: string }>('SELECT status FROM department_correction_requests WHERE id=$1', [approvalRequest.body.data.id])).rows[0].status).toBe('PENDING');
+      expect((await db.query<{ department_id: string }>('SELECT department_id FROM volunteers WHERE id=$1', [approvalVolunteer.volunteerId])).rows[0].department_id).toBe(csDeptId);
+      expect(receivingLeader.status).toBe(201);
+    } finally {
+      await db.query('DROP TRIGGER fail_test_correction_notice ON notifications');
+      await db.query('DROP FUNCTION fail_test_correction_notice()');
+    }
+
+    const inactiveVolunteer = await makeVolunteer('inactive', commDeptId);
+    const pending = await client.post('/api/v1/volunteers/department-corrections', { requestedDepartmentId: newDept.rows[0].id }, signAccessToken(inactiveVolunteer.user.id, inactiveVolunteer.user.token_version));
+    expect(pending.status).toBe(201);
+    await db.query(`CREATE FUNCTION fail_test_correction_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.title = 'Department correction closed' THEN RAISE EXCEPTION 'simulated notification failure'; END IF; RETURN NEW; END $$`);
+    await db.query('CREATE TRIGGER fail_test_correction_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION fail_test_correction_notice()');
+    try {
+      const failedDeactivation = await client.patch(`/api/v1/departments/${newDept.rows[0].id}`, { status: 'INACTIVE' }, superAdminToken);
+      expect(failedDeactivation.status).toBe(500);
+      expect((await db.query<{ status: string }>('SELECT status FROM departments WHERE id=$1', [newDept.rows[0].id])).rows[0].status).toBe('ACTIVE');
+      expect((await db.query<{ status: string }>('SELECT status FROM department_correction_requests WHERE id=$1', [pending.body.data.id])).rows[0].status).toBe('PENDING');
+    } finally {
+      await db.query('DROP TRIGGER fail_test_correction_notice ON notifications');
+      await db.query('DROP FUNCTION fail_test_correction_notice()');
+    }
+    expect((await client.patch(`/api/v1/departments/${newDept.rows[0].id}`, { status: 'INACTIVE' }, superAdminToken)).status).toBe(200);
+    expect((await db.query<{ status: string; decision_message: string }>('SELECT status, decision_message FROM department_correction_requests WHERE id=$1', [pending.body.data.id])).rows[0])
+      .toMatchObject({ status: 'REJECTED', decision_message: 'The receiving department was deactivated.' });
+  });
+
+  it('8b2. Permanent deletion removes login, volunteer profile, exclusively owned records and private files', async () => {
     const stamp = Date.now();
     const created = await client.post('/api/v1/users', {
       email: `governance-${stamp}@example.test`, fullName: 'Governance Test Staff', password: 'Password@123',
@@ -1448,7 +1796,11 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(revoke.status).toBe(200);
     const revokedVersion = await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id = $1', [staffId]);
     expect(revokedVersion.rows[0].token_version).toBeGreaterThan(initialVersion.rows[0].token_version);
-    expect((await client.delete(`/api/v1/users/${staffId}`, superAdminToken)).status).toBe(200);
+    const staffDeleted = await client.delete(`/api/v1/users/${staffId}`, superAdminToken);
+    expect(staffDeleted.status).toBe(200);
+    const duplicateStaffDelete = await client.delete(`/api/v1/users/${staffId}`, superAdminToken);
+    expect(duplicateStaffDelete.status).toBe(200);
+    expect(duplicateStaffDelete.body.data).toMatchObject({ operationId: staffDeleted.body.data.operationId, deleted: true, alreadyCompleted: true });
 
     const coordinator = await client.post('/api/v1/users', {
       email: `governance-coordinator-${stamp}@example.test`, fullName: 'Linked Coordinator', password: 'Password@123',
@@ -1464,18 +1816,38 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       'INSERT INTO event_coordinators (event_id, user_id) VALUES ($1, $2) RETURNING id',
       [coordinatedEvent.rows[0].id, coordinator.body.data.id],
     );
+    const sharedDocBytes = Buffer.from('disposable shared event document');
+    const sharedDocKey = `events/${randomUUID()}`;
+    const sharedDocHash = sha256Hex(sharedDocBytes);
+    await deletionStorageService.put(sharedDocKey, sharedDocBytes, 'application/pdf', sharedDocHash);
+    const sharedDoc = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name,stored_name,mime_type,size_bytes,storage_path,entity_type,entity_id,uploaded_by,storage_provider,storage_key,sha256,storage_status)
+       VALUES ('shared-event-document.pdf',$1,'application/pdf',$2,$3,'event_documentation',$4,$5,'local',$6,$7,'READY') RETURNING id`,
+      [`${randomUUID()}.pdf`, sharedDocBytes.length, `object://local/${sharedDocKey}`, coordinatedEvent.rows[0].id,
+        coordinator.body.data.id, sharedDocKey, sharedDocHash],
+    );
     expect((await client.delete(`/api/v1/users/${coordinator.body.data.id}`, superAdminToken)).status).toBe(200);
     const preservedCard = await db.query<{ user_id: string | null; name: string; phone: string | null; sort_order: number }>(
       'SELECT user_id, name, phone, sort_order FROM department_convenors WHERE id = $1', [linkedCard.body.data.id],
     );
     expect(preservedCard.rows[0]).toEqual({ user_id: null, name: 'Linked Coordinator', phone: '555-0177', sort_order: 19 });
-    expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM event_coordinators WHERE id = $1', [coordinatorAssignment.rows[0].id])).rows).toEqual([{ user_id: null }]);
+    expect((await db.query('SELECT id FROM event_coordinators WHERE id = $1', [coordinatorAssignment.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query<{ uploaded_by: string | null }>('SELECT uploaded_by FROM uploaded_files WHERE id=$1', [sharedDoc.rows[0].id])).rows[0].uploaded_by).toBeNull();
+    expect(await deletionStorageService.get(sharedDocKey)).toEqual(sharedDocBytes);
 
     const rollbackAccount = await client.post('/api/v1/users', {
       email: `governance-rollback-${stamp}@example.test`, fullName: 'Deletion Rollback Test', password: 'Password@123',
       roleCode: 'DEPARTMENT_ADMIN', departmentId: commDeptId,
     }, superAdminToken);
     expect(rollbackAccount.status).toBe(201);
+    const rollbackFileBytes = Buffer.from('must remain until the deletion transaction is eligible');
+    const rollbackFileKey = `events/${randomUUID()}`;
+    await deletionStorageService.put(rollbackFileKey, rollbackFileBytes, 'application/octet-stream', sha256Hex(rollbackFileBytes));
+    const rollbackFile = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name,stored_name,mime_type,size_bytes,storage_path,entity_type,uploaded_by,storage_provider,storage_key,sha256,storage_status)
+       VALUES ('rollback-private.bin',$1,'application/octet-stream',$2,$3,'private_upload',$4,'local',$5,$6,'READY') RETURNING id`,
+      [`${randomUUID()}.bin`, rollbackFileBytes.length, `object://local/${rollbackFileKey}`, rollbackAccount.body.data.id, rollbackFileKey, sha256Hex(rollbackFileBytes)],
+    );
     const rollbackCard = await client.post('/api/v1/convenors', {
       departmentId: commDeptId, userId: rollbackAccount.body.data.id,
       name: 'Rollback Contact', designation: 'Department Leader', phone: '555-0166', sortOrder: 20,
@@ -1494,17 +1866,27 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     try {
       const failedDeletion = await client.delete(`/api/v1/users/${rollbackAccount.body.data.id}`, superAdminToken);
       expect(failedDeletion.status).toBe(409);
-      expect(failedDeletion.body.error.code).toBe('USER_HAS_RETAINED_RECORDS');
+      expect(failedDeletion.body.error.code).toBe('USER_HAS_RESTRICTIVE_DEPENDENCIES');
       expect((await db.query<{ status: string; token_version: number; password_hash: string }>(
         'SELECT status, token_version, password_hash FROM users WHERE id = $1', [rollbackAccount.body.data.id],
-      )).rows).toEqual(rollbackBefore.rows);
+      )).rows[0]).toMatchObject({ status: rollbackBefore.rows[0].status, password_hash: rollbackBefore.rows[0].password_hash });
+      expect((await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id=$1', [rollbackAccount.body.data.id])).rows[0].token_version).toBe(rollbackBefore.rows[0].token_version);
       expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM department_convenors WHERE id = $1', [rollbackCard.body.data.id])).rows[0].user_id).toBe(rollbackAccount.body.data.id);
       expect((await db.query<{ is_active: boolean }>('SELECT is_active FROM department_assignments WHERE user_id = $1', [rollbackAccount.body.data.id])).rows[0].is_active).toBe(true);
       expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM event_coordinators WHERE id = $1', [rollbackCoordinator.rows[0].id])).rows[0].user_id).toBe(rollbackAccount.body.data.id);
       expect((await db.query('SELECT id FROM audit_logs WHERE action = \'USER_PERMANENTLY_DELETED\' AND entity_id = $1', [rollbackAccount.body.data.id])).rows).toHaveLength(0);
+      expect((await db.query('SELECT id FROM account_deletion_jobs WHERE target_user_id=$1', [rollbackAccount.body.data.id])).rows).toHaveLength(0);
+      expect((await db.query('SELECT id FROM uploaded_files WHERE id=$1', [rollbackFile.rows[0].id])).rows).toHaveLength(1);
+      expect(await deletionStorageService.get(rollbackFileKey)).toEqual(rollbackFileBytes);
     } finally {
       await db.query('DROP TABLE account_deletion_test_restrict');
-      await client.delete(`/api/v1/users/${rollbackAccount.body.data.id}`, superAdminToken);
+      const resumed = await client.delete(`/api/v1/users/${rollbackAccount.body.data.id}`, superAdminToken);
+      expect(resumed.status).toBe(200);
+      expect((await db.query('SELECT id FROM users WHERE id=$1', [rollbackAccount.body.data.id])).rows).toHaveLength(0);
+      expect((await db.query('SELECT id FROM uploaded_files WHERE id=$1', [rollbackFile.rows[0].id])).rows).toHaveLength(0);
+      await expect(deletionStorageService.get(rollbackFileKey)).rejects.toThrow();
+      expect((await db.query<{ user_id: string | null }>('SELECT user_id FROM department_convenors WHERE id=$1', [rollbackCard.body.data.id])).rows[0].user_id).toBeNull();
+      expect((await db.query('SELECT id FROM event_coordinators WHERE id=$1', [rollbackCoordinator.rows[0].id])).rows).toHaveLength(0);
     }
 
     const volunteerRole = await db.query<{ id: string }>(`SELECT id FROM roles WHERE code = 'VOLUNTEER'`);
@@ -1552,21 +1934,18 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       `INSERT INTO eligibility_records (volunteer_id, batch_semester_id, status, is_snapshot, snapshot_reason)
        VALUES ($1, $2, 'ELIGIBLE', TRUE, 'retained test history')`, [noHistoryProfile.rows[0].id, historySlot.rows[0].id],
     );
-    certificateFixtureDir = await mkdtemp(path.join(tmpdir(), 'yrc-disposable-certificate-'));
-    const certificateObjectPath = path.join(certificateFixtureDir, `${randomUUID()}.pdf`);
-    const certificateBytes = Buffer.from('%PDF-1.4\nDisposable account deletion regression fixture.\n%%EOF\n');
-    await writeFile(certificateObjectPath, certificateBytes, { flag: 'wx' });
-    const certificateHashBeforeDelete = createHash('sha256').update(await readFile(certificateObjectPath)).digest('hex');
-    const certificateFileUrl = pathToFileURL(certificateObjectPath).href;
-    const certificateFile = await db.query<{ id: string }>(
-      `INSERT INTO uploaded_files (original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by)
-       VALUES ('disposable-test.pdf', $1, 'application/pdf', $2, $3, 'certificate', $4) RETURNING id`,
-      [path.basename(certificateObjectPath), certificateBytes.length, certificateObjectPath, volunteerUser.rows[0].id],
+    const accountOwnedAudit = await db.query<{ id: string }>(
+      `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id)
+       VALUES ($1, 'DISPOSABLE_ACCOUNT_ACTION', 'event', $2) RETURNING id`,
+      [volunteerUser.rows[0].id, historySlot.rows[0].event_id],
     );
-    const retainedCertificate = await db.query<{ id: string }>(
-      `INSERT INTO certificates (volunteer_id, batch_semester_id, title, certificate_number, file_id, file_url)
-       VALUES ($1, $2, 'Disposable test certificate', $3, $4, $5) RETURNING id`,
-      [noHistoryProfile.rows[0].id, historySlot.rows[0].id, `CERT-${stamp}`, certificateFile.rows[0].id, certificateFileUrl],
+    const privateBytes = Buffer.from('disposable account-owned document');
+    const privateKey = `events/${randomUUID()}`;
+    await deletionStorageService.put(privateKey, privateBytes, 'application/octet-stream', sha256Hex(privateBytes));
+    const privateFile = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by, storage_provider, storage_key, sha256, storage_status)
+       VALUES ('disposable-private.bin', $1, 'application/octet-stream', $2, $3, 'private_upload', $4, 'local', $5, $6, 'READY') RETURNING id`,
+      [`${randomUUID()}.bin`, privateBytes.length, `object://local/${privateKey}`, volunteerUser.rows[0].id, privateKey, sha256Hex(privateBytes)],
     );
     const linkedVolunteerCard = await db.query<{ id: string }>(
       `INSERT INTO department_convenors (department_id, user_id, name, designation, phone, sort_order)
@@ -1586,6 +1965,10 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
       `INSERT INTO volunteer_application_history (application_id, actor_user_id, action, note)
        VALUES ($1, $2, 'APPROVED', $3)`, [application.rows[0].id, volunteerUser.rows[0].id, applicationNote],
     );
+    const pendingCorrection = await db.query<{ id: string }>(
+      `INSERT INTO department_correction_requests (volunteer_id, current_department_id, requested_department_id)
+       VALUES ($1, $2, $3) RETURNING id`, [noHistoryProfile.rows[0].id, csDeptId, commDeptId],
+    );
     const volunteerTokenVersion = await db.query<{ token_version: number }>('SELECT token_version FROM users WHERE id = $1', [volunteerUser.rows[0].id]);
     const priorVolunteerAccess = signAccessToken(volunteerUser.rows[0].id, volunteerTokenVersion.rows[0].token_version);
     const priorVolunteerRefresh = `yrc_refresh_token=${signRefreshToken(volunteerUser.rows[0].id, volunteerTokenVersion.rows[0].token_version)}`;
@@ -1595,36 +1978,36 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(rejectedVolunteerRefresh.status).toBe(401);
     expect(rejectedVolunteerRefresh.body.error.code).toBe('SESSION_REVOKED');
     expect((await db.query('SELECT id FROM users WHERE id = $1', [volunteerUser.rows[0].id])).rows).toHaveLength(0);
-    expect((await db.query<{ user_id: string | null; full_name: string; identity_redacted_at: string | null; account_status: string }>(
-      'SELECT user_id, full_name, identity_redacted_at, account_status FROM volunteers WHERE id = $1', [noHistoryProfile.rows[0].id],
-    )).rows[0]).toMatchObject({ user_id: null, full_name: expect.stringMatching(/^Former Volunteer/), account_status: 'INACTIVE' });
-    expect((await db.query('SELECT identity_redacted_at FROM volunteers WHERE id = $1 AND identity_redacted_at IS NOT NULL', [noHistoryProfile.rows[0].id])).rows).toHaveLength(1);
-    expect((await db.query('SELECT id FROM volunteers WHERE user_id = $1', [volunteerUser.rows[0].id])).rows).toHaveLength(0);
-    const retainedHistoryCounts = await db.query<{ enrollments: number; participants: number; attendance: number; audit: number; activities: number; eligibility: number; certificates: number }>(
+    expect((await db.query(
+      `SELECT id FROM audit_logs
+       WHERE entity_type = 'user' AND entity_id = $1 AND action = 'USER_PERMANENTLY_DELETED'`,
+      [volunteerUser.rows[0].id],
+    )).rows).toHaveLength(1);
+    expect((await db.query(
+      `SELECT id FROM audit_logs
+       WHERE entity_type = 'user' AND entity_id = $1 AND action = 'USER_SUSPENDED_FOR_RETAINED_RECORDS'`,
+      [volunteerUser.rows[0].id],
+    )).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM volunteers WHERE id = $1 OR user_id = $2', [noHistoryProfile.rows[0].id, volunteerUser.rows[0].id])).rows).toHaveLength(0);
+    const deletedHistoryCounts = await db.query<{ enrollments: number; participants: number; attendance: number; audit: number; activities: number; eligibility: number }>(
       `SELECT (SELECT COUNT(*)::int FROM academic_enrollments WHERE volunteer_id = $1) AS enrollments,
               (SELECT COUNT(*)::int FROM event_participants WHERE id = $2) AS participants,
               (SELECT COUNT(*)::int FROM attendance_records WHERE id = $3) AS attendance,
               (SELECT COUNT(*)::int FROM attendance_audit_logs WHERE attendance_record_id = $3) AS audit,
               (SELECT COUNT(*)::int FROM volunteer_activities WHERE attendance_id = $3) AS activities,
-              (SELECT COUNT(*)::int FROM eligibility_records WHERE volunteer_id = $1) AS eligibility,
-              (SELECT COUNT(*)::int FROM certificates WHERE id = $4) AS certificates`,
-      [noHistoryProfile.rows[0].id, eventParticipant.rows[0].id, retainedAttendance.rows[0].id, retainedCertificate.rows[0].id],
+              (SELECT COUNT(*)::int FROM eligibility_records WHERE volunteer_id = $1) AS eligibility`,
+      [noHistoryProfile.rows[0].id, eventParticipant.rows[0].id, retainedAttendance.rows[0].id],
     );
-    expect(retainedHistoryCounts.rows[0]).toEqual({ enrollments: 1, participants: 1, attendance: 1, audit: 1, activities: 1, eligibility: 1, certificates: 1 });
-    expect((await db.query<{ marked_by: string | null }>('SELECT marked_by FROM attendance_records WHERE id = $1', [retainedAttendance.rows[0].id])).rows[0].marked_by).toBeNull();
-    expect((await db.query<{ performed_by: string | null }>('SELECT performed_by FROM attendance_audit_logs WHERE attendance_record_id = $1', [retainedAttendance.rows[0].id])).rows[0].performed_by).toBeNull();
-    expect((await db.query<{ uploaded_by: string | null }>('SELECT uploaded_by FROM uploaded_files WHERE id = $1', [certificateFile.rows[0].id])).rows[0].uploaded_by).toBeNull();
-    expect((await db.query<{ certificate_number: string; file_url: string; file_id: string }>('SELECT certificate_number, file_url, file_id FROM certificates WHERE id = $1', [retainedCertificate.rows[0].id])).rows[0]).toEqual({ certificate_number: `CERT-${stamp}`, file_url: certificateFileUrl, file_id: certificateFile.rows[0].id });
-    const retainedCertificateBytes = await readFile(certificateObjectPath);
-    expect(createHash('sha256').update(retainedCertificateBytes).digest('hex')).toBe(certificateHashBeforeDelete);
-    expect(pathToFileURL(certificateObjectPath).href).toBe(certificateFileUrl);
-    expect((await db.query<{ full_name: string; password_hash: string | null; email: string; mobile_number: string | null }>('SELECT full_name, password_hash, email, mobile_number FROM volunteer_applications WHERE id = $1', [application.rows[0].id])).rows[0]).toMatchObject({ full_name: expect.stringMatching(/^Former Applicant/), password_hash: null, mobile_number: null });
-    expect((await db.query<{ note: string }>('SELECT note FROM volunteer_application_history WHERE application_id = $1', [application.rows[0].id])).rows[0].note).not.toBe(applicationNote);
+    expect(deletedHistoryCounts.rows[0]).toEqual({ enrollments: 0, participants: 0, attendance: 0, audit: 0, activities: 0, eligibility: 0 });
+    expect((await db.query('SELECT id FROM audit_logs WHERE id=$1', [accountOwnedAudit.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id = $1', [privateFile.rows[0].id])).rows).toHaveLength(0);
+    await expect(deletionStorageService.get(privateKey)).rejects.toThrow();
+    expect((await db.query('SELECT id FROM volunteer_applications WHERE id = $1', [application.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM volunteer_application_history WHERE application_id = $1', [application.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM department_correction_requests WHERE id=$1', [pendingCorrection.rows[0].id])).rows).toHaveLength(0);
     expect((await db.query<{ user_id: string | null; name: string; phone: string | null }>('SELECT user_id, name, phone FROM department_convenors WHERE id = $1', [linkedVolunteerCard.rows[0].id])).rows[0]).toEqual({ user_id: null, name: 'Preserved Contact Name', phone: '555-0188' });
-    const retainedProfileDetail = await client.get(`/api/v1/volunteers/${noHistoryProfile.rows[0].id}`, superAdminToken);
-    expect(retainedProfileDetail.status).toBe(200);
-    expect(retainedProfileDetail.body.data.enrollments).toHaveLength(1);
-    expect(retainedProfileDetail.body.data.participation).toHaveLength(1);
+    const deletedProfileDetail = await client.get(`/api/v1/volunteers/${noHistoryProfile.rows[0].id}`, superAdminToken);
+    expect(deletedProfileDetail.status).toBe(404);
 
     const noCredentialApplication = await db.query<{ id: string }>(
       `INSERT INTO volunteer_applications (
@@ -1750,23 +2133,175 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
         'SELECT user_id, name, phone FROM department_convenors WHERE id = $1', [contact.rows[0].id],
       );
       expect(retainedContact.rows).toEqual([{ user_id: null, name: `Preserved ${roleCode} Card`, phone: '555-0199' }]);
-      expect((await db.query<{ user_id: string | null }>(
-        'SELECT user_id FROM event_coordinators WHERE id = $1', [coordinator.rows[0].id],
-      )).rows).toEqual([{ user_id: null }]);
+      expect((await db.query('SELECT id FROM event_coordinators WHERE id = $1', [coordinator.rows[0].id])).rows).toHaveLength(0);
 
       if (assignmentId) {
-        expect((await db.query<{ user_id: string | null; is_active: boolean; revoked_at: Date | null }>(
-          'SELECT user_id, is_active, revoked_at FROM department_assignments WHERE id = $1', [assignmentId],
-        )).rows).toMatchObject([{ user_id: null, is_active: false, revoked_at: expect.any(Date) }]);
+        expect((await db.query('SELECT id FROM department_assignments WHERE id = $1', [assignmentId])).rows).toHaveLength(0);
       } else {
         expect((await db.query('SELECT id FROM department_assignments WHERE user_id = $1', [userId])).rows).toHaveLength(0);
       }
     }
   });
 
-  it('8b4. User management reports deletion success only after API resolution and reports failures', async () => {
+  it('8b4. Deletion waits for an in-flight upload and then removes its bytes and metadata', async () => {
+    const stamp = Date.now();
+    const initiatorLogin = await client.post('/api/v1/auth/login', {
+      email: 'admin.test@example.invalid', password: 'test-only-password-123',
+    });
+    expect(initiatorLogin.status).toBe(200);
+    const initiatorToken = initiatorLogin.body.data.accessToken as string;
+    const created = await client.post('/api/v1/users', {
+      email: `upload-delete-race-${stamp}@example.test`, fullName: 'Disposable Upload Race Admin',
+      password: 'Password@123', roleCode: 'SUPER_ADMIN',
+    }, initiatorToken);
+    expect(created.status).toBe(201);
+    const uploadLogin = await client.post('/api/v1/auth/login', {
+      email: `upload-delete-race-${stamp}@example.test`, password: 'Password@123',
+    });
+    expect(uploadLogin.status).toBe(200);
+    const category = await db.query<{ id: string }>('SELECT id FROM event_categories ORDER BY name LIMIT 1');
+    const event = await db.query<{ id: string }>(
+      `INSERT INTO events (title, description, category_id, event_date, location, status, created_by)
+       VALUES ($1, 'Disposable upload race fixture', $2, NOW(), 'Local test venue', 'PUBLISHED', $3) RETURNING id`,
+      [`Upload deletion race ${stamp}`, category.rows[0].id, created.body.data.id],
+    );
+
+    let announcePutStarted!: () => void;
+    let permitPut!: () => void;
+    const putStarted = new Promise<void>((resolve) => { announcePutStarted = resolve; });
+    const putGate = new Promise<void>((resolve) => { permitPut = resolve; });
+    const trackedKeys = new Set<string>();
+    const gatedStorage: StorageService = {
+      provider: deletionStorageService.provider,
+      assertAvailable: () => deletionStorageService.assertAvailable(),
+      put: async (key, bytes, contentType, checksum) => {
+        trackedKeys.add(key);
+        announcePutStarted();
+        await putGate;
+        await deletionStorageService.put(key, bytes, contentType, checksum);
+      },
+      get: (key) => deletionStorageService.get(key),
+      delete: (key) => deletionStorageService.delete(key),
+      getLegacy: (storagePath) => deletionStorageService.getLegacy(storagePath),
+      deleteLegacy: (storagePath, allowMissing) => deletionStorageService.deleteLegacy(storagePath, allowMissing),
+    };
+    const uploadApp = createApp(db, { disableRateLimit: true, storageService: gatedStorage });
+    const pdf = Buffer.from('%PDF-1.4\nDisposable upload race fixture\n%%EOF\n');
+    let uploadPromise: Promise<any> | undefined;
+    let deletionFinished = false;
+    try {
+      uploadPromise = (async () => await request(uploadApp)
+        .post(`/api/v1/events/${event.rows[0].id}/documentation`)
+        .set('Authorization', `Bearer ${uploadLogin.body.data.accessToken}`)
+        .attach('file', pdf, { filename: `upload-race-${stamp}.pdf`, contentType: 'application/pdf' }))();
+      await putStarted;
+      const deletionPromise = client.delete(`/api/v1/users/${created.body.data.id}`, initiatorToken)
+        .finally(() => { deletionFinished = true; });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(deletionFinished).toBe(false);
+      permitPut();
+      const [upload, deleted] = await Promise.all([
+        uploadPromise,
+        deletionPromise,
+      ]);
+      expect(upload.status).toBe(201);
+      expect(upload.body.data.storage_status).toBe('READY');
+      expect(deleted.status).toBe(200);
+      const uploadedMetadata = await db.query<{ id: string; uploaded_by: string | null; storage_status: string }>(
+        "SELECT id, uploaded_by, storage_status FROM uploaded_files WHERE entity_type='event_documentation' AND entity_id=$1 ORDER BY created_at DESC LIMIT 1",
+        [event.rows[0].id],
+      );
+      expect(uploadedMetadata.rows[0]).toMatchObject({ uploaded_by: null, storage_status: 'READY' });
+      for (const key of trackedKeys) expect(await deletionStorageService.get(key)).toEqual(pdf);
+      expect((await db.query('SELECT id FROM users WHERE id=$1', [created.body.data.id])).rows).toHaveLength(0);
+    } finally {
+      permitPut();
+      if (uploadPromise) await uploadPromise.catch(() => undefined);
+      for (const key of trackedKeys) await deletionStorageService.delete(key).catch(() => undefined);
+    }
+  });
+
+  it('8b4a. Deletion cancels a PENDING upload paused after metadata commit without leaving an object or blocking retry', async () => {
+    const stamp = Date.now();
+    const initiatorLogin = await client.post('/api/v1/auth/login', {
+      email: 'admin.test@example.invalid', password: 'test-only-password-123',
+    });
+    expect(initiatorLogin.status).toBe(200);
+    const initiatorToken = initiatorLogin.body.data.accessToken as string;
+    const created = await client.post('/api/v1/users', {
+      email: `upload-cancel-race-${stamp}@example.test`, fullName: 'Disposable Upload Cancellation Admin',
+      password: 'Password@123', roleCode: 'SUPER_ADMIN',
+    }, initiatorToken);
+    expect(created.status).toBe(201);
+    const uploadLogin = await client.post('/api/v1/auth/login', {
+      email: `upload-cancel-race-${stamp}@example.test`, password: 'Password@123',
+    });
+    expect(uploadLogin.status).toBe(200);
+    const category = await db.query<{ id: string }>('SELECT id FROM event_categories ORDER BY name LIMIT 1');
+    const event = await db.query<{ id: string }>(
+      `INSERT INTO events (title, description, category_id, event_date, location, status, created_by)
+       VALUES ($1, 'Disposable cancelled upload fixture', $2, NOW(), 'Local test venue', 'PUBLISHED', $3) RETURNING id`,
+      [`Upload cancellation race ${stamp}`, category.rows[0].id, created.body.data.id],
+    );
+    let releaseAfterMetadata!: () => void;
+    let announceMetadataCommitted!: () => void;
+    const metadataCommitted = new Promise<void>((resolve) => { announceMetadataCommitted = resolve; });
+    const afterMetadata = new Promise<void>((resolve) => { releaseAfterMetadata = resolve; });
+    const pausedPool: DbPool = {
+      query: db.query.bind(db),
+      async withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+        let insertedFileMetadata = false;
+        const result = await db.withTransaction((tx) => fn({
+          async query<R extends QueryResultRow = QueryResultRow>(text: string, params?: unknown[]) {
+            if (/INSERT INTO uploaded_files/i.test(text)) insertedFileMetadata = true;
+            return tx.query<R>(text, params);
+          },
+        }));
+        if (insertedFileMetadata) {
+          announceMetadataCommitted();
+          await afterMetadata;
+        }
+        return result;
+      },
+      async close() {},
+    };
+    const uploadApp = createApp(pausedPool, { disableRateLimit: true, storageService: deletionStorageService });
+    const pdf = Buffer.from('%PDF-1.4\nDisposable cancelled upload fixture\n%%EOF\n');
+    let uploadPromise: Promise<any> | undefined;
+    try {
+      uploadPromise = (async () => await request(uploadApp)
+        .post(`/api/v1/events/${event.rows[0].id}/documentation`)
+        .set('Authorization', `Bearer ${uploadLogin.body.data.accessToken}`)
+        .attach('file', pdf, { filename: `upload-cancel-${stamp}.pdf`, contentType: 'application/pdf' }))();
+      await metadataCommitted;
+      const pendingFile = await db.query<{ id: string; storage_key: string; storage_status: string }>(
+        "SELECT id, storage_key, storage_status FROM uploaded_files WHERE uploaded_by = $1 AND entity_type = 'event_documentation' ORDER BY created_at DESC LIMIT 1",
+        [created.body.data.id],
+      );
+      expect(pendingFile.rows[0]?.storage_status).toBe('PENDING');
+
+      const firstDeletion = await client.delete(`/api/v1/users/${created.body.data.id}`, initiatorToken);
+      expect(firstDeletion.status).toBe(503);
+      expect(firstDeletion.body.error.code).toBe('USER_DELETION_PENDING');
+      releaseAfterMetadata();
+      const upload = await uploadPromise;
+      expect(upload.status).toBe(409);
+      expect(JSON.stringify(upload.body)).toContain('UPLOAD_ACCOUNT_INVALIDATED');
+      await expect(deletionStorageService.get(pendingFile.rows[0].storage_key)).rejects.toThrow();
+
+      const retry = await client.delete(`/api/v1/users/${created.body.data.id}`, initiatorToken);
+      expect(retry.status).toBe(200);
+      expect((await db.query('SELECT id FROM users WHERE id = $1', [created.body.data.id])).rows).toHaveLength(0);
+      expect((await db.query('SELECT id FROM uploaded_files WHERE id = $1', [pendingFile.rows[0].id])).rows).toHaveLength(0);
+    } finally {
+      releaseAfterMetadata();
+      await uploadPromise?.catch(() => undefined);
+    }
+  });
+
+  it('8b5. User management reports deletion success only after API resolution and reports failures', async () => {
     const usersPage = await readFile(path.resolve(process.cwd(), '../../apps/web/src/pages/UsersPage.tsx'), 'utf8');
-    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`, { reason: deleteReason.trim(), currentPassword: deletePassword })');
+    const deleteCall = usersPage.indexOf('await api.delete(`/users/${deleteTarget.id}`)');
     const successState = usersPage.indexOf("setDeleteSuccess('Account permanently deleted.')");
     const catchBlock = usersPage.indexOf('} catch (err) {', deleteCall);
     const deleteError = usersPage.indexOf('setDeleteError(message)', catchBlock);
@@ -1774,6 +2309,8 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(successState).toBeGreaterThan(deleteCall);
     expect(catchBlock).toBeGreaterThan(successState);
     expect(deleteError).toBeGreaterThan(catchBlock);
+    expect(usersPage).not.toContain('current password');
+    expect(usersPage).not.toContain('Mandatory deletion reason');
   });
 
   it('8b5. Department Admin deletion review and execution stay inside assigned department scope', async () => {
@@ -1831,7 +2368,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect((await db.query('SELECT id FROM users WHERE id = $1', [inside.body.data.id])).rows).toHaveLength(0);
   });
 
-  it('8b6. Permanent deletion requires a reason and does not mutate the target when it is missing', async () => {
+  it('8b6. Permanent deletion needs no password or reason and removes account-specific notifications and receipts', async () => {
     const created = await client.post('/api/v1/users', {
       email: `reason-required-${Date.now()}@example.test`, fullName: 'Disposable Reason Fixture',
       password: 'Password@123', roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
@@ -1847,49 +2384,44 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     await db.query('INSERT INTO announcement_reads (announcement_id, user_id) VALUES ($1, $2)',
       [announcement.rows[0].id, created.body.data.id]);
     const response = await client.deleteWithoutBody(`/api/v1/users/${created.body.data.id}`, superAdminToken);
-    expect(response.status).toBe(400);
-    expect(response.body.error.code).toBe('DELETION_REASON_REQUIRED');
-    expect((await db.query('SELECT id FROM users WHERE id = $1', [created.body.data.id])).rows).toHaveLength(1);
-    expect((await db.query(
-      `SELECT id FROM audit_logs WHERE action = 'USER_PERMANENT_DELETION_FAILED' AND entity_id = $1`,
-      [created.body.data.id],
-    )).rows).toHaveLength(1);
-    expect((await db.query('SELECT id FROM notifications WHERE user_id = $1', [created.body.data.id])).rows).toHaveLength(1);
-    expect((await db.query('SELECT user_id FROM announcement_reads WHERE announcement_id = $1', [announcement.rows[0].id])).rows).toHaveLength(1);
-    const deleted = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
-    expect(deleted.status).toBe(200);
+    expect(response.status).toBe(200);
+    expect((await db.query('SELECT id FROM users WHERE id = $1', [created.body.data.id])).rows).toHaveLength(0);
     expect((await db.query('SELECT id FROM notifications WHERE user_id = $1', [created.body.data.id])).rows).toHaveLength(0);
     expect((await db.query('SELECT user_id FROM announcement_reads WHERE announcement_id = $1', [announcement.rows[0].id])).rows).toHaveLength(0);
     expect((await db.query('SELECT id FROM announcements WHERE id = $1', [announcement.rows[0].id])).rows).toHaveLength(1);
   });
 
-  it('8b6a. Permanent deletion verifies the initiating administrator password server-side', async () => {
+  it('8b6b. Deletion operation IDs are stable, replayable and cannot be reused for another target', async () => {
+    const suffix = randomUUID();
+    const first = await client.post('/api/v1/users', {
+      email: `idempotency-first-${suffix}@example.test`, fullName: 'First Idempotency Fixture',
+      password: 'Password@123', roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    const second = await client.post('/api/v1/users', {
+      email: `idempotency-second-${suffix}@example.test`, fullName: 'Second Idempotency Fixture',
+      password: 'Password@123', roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
+    }, superAdminToken);
+    const operationId = randomUUID();
+    const completed = await client.delete(`/api/v1/users/${first.body.data.id}`, superAdminToken, operationId);
+    expect(completed.status).toBe(200);
+    expect(completed.body.data.operationId).toBe(operationId);
+    const replay = await client.delete(`/api/v1/users/${first.body.data.id}`, superAdminToken, operationId);
+    expect(replay.status).toBe(200);
+    expect(replay.body.data).toMatchObject({ operationId, deleted: true, alreadyCompleted: true });
+    const conflict = await client.delete(`/api/v1/users/${second.body.data.id}`, superAdminToken, operationId);
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.error.code).toBe('OPERATION_ID_CONFLICT');
+    expect((await db.query('SELECT id FROM users WHERE id=$1', [second.body.data.id])).rows).toHaveLength(1);
+  });
+
+  it('8b6a. Legacy password and reason fields are no longer required for permanent deletion', async () => {
     const created = await client.post('/api/v1/users', {
       email: `password-reverify-${Date.now()}@example.test`, fullName: 'Password Reverification Fixture',
       password: 'Password@123', roleCode: 'DEPARTMENT_LEADER', departmentId: commDeptId,
     }, superAdminToken);
     expect(created.status).toBe(201);
 
-    const missingPassword = await client.deleteWithBody(
-      `/api/v1/users/${created.body.data.id}`,
-      { reason: 'Disposable account governance regression test.' },
-      superAdminToken,
-    );
-    expect(missingPassword.status).toBe(400);
-    expect(missingPassword.body.error.code).toBe('PASSWORD_REVERIFICATION_REQUIRED');
-
-    const wrongPassword = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken, 'wrong-password-not-to-be-logged');
-    expect(wrongPassword.status).toBe(401);
-    expect(wrongPassword.body.error.code).toBe('PASSWORD_REVERIFICATION_FAILED');
-    expect((await db.query('SELECT id FROM users WHERE id = $1', [created.body.data.id])).rows).toHaveLength(1);
-    const failedAudit = await db.query<{ metadata_json: Record<string, unknown> }>(
-      `SELECT metadata_json FROM audit_logs
-       WHERE action = 'USER_PERMANENT_DELETION_FAILED' AND entity_id = $1
-       ORDER BY created_at DESC LIMIT 1`, [created.body.data.id],
-    );
-    expect(JSON.stringify(failedAudit.rows[0]?.metadata_json)).not.toContain('wrong-password-not-to-be-logged');
-
-    const deleted = await client.delete(`/api/v1/users/${created.body.data.id}`, superAdminToken);
+    const deleted = await client.deleteWithoutBody(`/api/v1/users/${created.body.data.id}`, superAdminToken);
     expect(deleted.status).toBe(200);
     expect((await db.query('SELECT id FROM users WHERE id = $1', [created.body.data.id])).rows).toHaveLength(0);
   });
@@ -1918,7 +2450,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     const firstSuccessCount = outcomes.filter((result) => result.status === 200).length;
     expect(firstSuccessCount).toBe(1);
     const rejectedConcurrentRequest = outcomes.find((result) => result.status !== 200);
-    expect([401, 409]).toContain(rejectedConcurrentRequest?.status);
+    expect([401, 403, 409]).toContain(rejectedConcurrentRequest?.status);
     const activeAdmins = await db.query<{ count: number }>(
       `SELECT COUNT(*)::int AS count FROM users u JOIN roles r ON r.id = u.role_id
        WHERE r.code = 'SUPER_ADMIN' AND u.status = 'ACTIVE'`,

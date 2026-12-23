@@ -725,36 +725,60 @@ eventsRouter.post(
       }
       throw new AppError(503, 'FILE_STORAGE_UNAVAILABLE', 'File storage is unavailable. Contact the system administrator.');
     }
-    const fileRow = await req.db.query(
-      `INSERT INTO uploaded_files (
-         original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, entity_id, uploaded_by,
-         storage_provider, storage_key, sha256, storage_status
-       ) VALUES ($1, $2, $3, $4, $5, 'event_documentation', $6, $7, $8, $9, $10, 'PENDING')
-       RETURNING id, original_name, mime_type, size_bytes, created_at`,
-      [
-        req.file.originalname,
-        storedName,
-        req.file.mimetype,
-        req.file.size,
-        `object://${req.storageService.provider}/${key}`,
-        eventId,
-        req.authUser!.id,
-        req.storageService.provider,
-        key,
-        sha256,
-      ],
-    );
+    const fileRow = await req.db.withTransaction(async (tx) => {
+      const owner = await tx.query<{ status: string }>(
+        'SELECT status FROM users WHERE id = $1 FOR UPDATE', [req.authUser!.id],
+      );
+      if (!owner.rows[0] || owner.rows[0].status !== 'ACTIVE') {
+        throw new AppError(409, 'UPLOAD_ACCOUNT_INVALIDATED', 'Your account became unavailable before the upload could be recorded.');
+      }
+      const pendingDeletion = await tx.query<{ exists: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM account_deletion_jobs WHERE target_user_id = $1 AND status = 'CLEANUP_PENDING') AS exists`,
+        [req.authUser!.id],
+      );
+      if (pendingDeletion.rows[0]?.exists) {
+        throw new AppError(409, 'UPLOAD_ACCOUNT_INVALIDATED', 'Uploads are blocked while account deletion is pending.');
+      }
+      return tx.query(
+        `INSERT INTO uploaded_files (
+           original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, entity_id, uploaded_by,
+           storage_provider, storage_key, sha256, storage_status
+         ) VALUES ($1, $2, $3, $4, $5, 'event_documentation', $6, $7, $8, $9, $10, 'PENDING')
+         RETURNING id, original_name, mime_type, size_bytes, created_at`,
+        [
+          req.file!.originalname, storedName, req.file!.mimetype, req.file!.size,
+          `object://${req.storageService.provider}/${key}`, eventId, req.authUser!.id,
+          req.storageService.provider, key, sha256,
+        ],
+      );
+    });
 
     try {
-      await req.storageService.put(key, req.file.buffer, req.file.mimetype, sha256);
-      const storedBytes = await req.storageService.get(key);
-      if (storedBytes.length !== req.file.size || verifyUploadedFile({ ...req.file, buffer: storedBytes } as Express.Multer.File) !== sha256) {
-        await req.db.query('UPDATE uploaded_files SET storage_status = \'FAILED\' WHERE id = $1', [fileRow.rows[0].id]);
-        throw new AppError(503, 'FILE_STORAGE_VERIFICATION_FAILED', 'Stored upload did not pass integrity verification.');
-      }
-      await req.db.query('UPDATE uploaded_files SET storage_status = \'READY\' WHERE id = $1', [fileRow.rows[0].id]);
+      await req.db.withTransaction(async (tx) => {
+        // This lock serializes the metadata row with deletion's manifest claim.
+        // Deletion also locks and invalidates the owner before it claims files,
+        // so it cannot remove bytes while this write transaction is active.
+        await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [fileRow.rows[0].id]);
+        const owner = await tx.query<{ status: string }>(
+          'SELECT status FROM users WHERE id = $1 FOR SHARE', [req.authUser!.id],
+        );
+        const pendingDeletion = await tx.query<{ exists: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM account_deletion_jobs WHERE target_user_id = $1 AND status = 'CLEANUP_PENDING') AS exists`,
+          [req.authUser!.id],
+        );
+        if (!owner.rows[0] || owner.rows[0].status !== 'ACTIVE' || pendingDeletion.rows[0]?.exists) {
+          throw new AppError(409, 'UPLOAD_ACCOUNT_INVALIDATED', 'Account deletion began before the file could be stored.');
+        }
+        await req.storageService.put(key, req.file!.buffer, req.file!.mimetype, sha256);
+        const storedBytes = await req.storageService.get(key);
+        if (storedBytes.length !== req.file!.size || verifyUploadedFile({ ...req.file!, buffer: storedBytes } as Express.Multer.File) !== sha256) {
+          throw new AppError(503, 'FILE_STORAGE_VERIFICATION_FAILED', 'Stored upload did not pass integrity verification.');
+        }
+        await tx.query('UPDATE uploaded_files SET storage_status = \'READY\' WHERE id = $1', [fileRow.rows[0].id]);
+      });
     } catch (error) {
       await req.db.query('UPDATE uploaded_files SET storage_status = \'FAILED\' WHERE id = $1', [fileRow.rows[0].id]).catch(() => undefined);
+      if (error instanceof AppError && error.code === 'UPLOAD_ACCOUNT_INVALIDATED') throw error;
       if (error instanceof StorageUnavailableError) {
         throw new AppError(503, 'FILE_STORAGE_UNAVAILABLE', 'File storage is not configured. Contact the system administrator.');
       }

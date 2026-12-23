@@ -15,6 +15,7 @@ export type RoleCode = (typeof ROLES)[keyof typeof ROLES];
 
 export const PERMISSIONS = {
   USERS_MANAGE: 'users:manage',
+  USERS_DELETE_ASSIGNED: 'users:delete_assigned',
   USERS_RESET_PASSWORDS: 'users:reset_passwords',
   DEPARTMENTS_CREATE_EDIT: 'departments:create_edit',
   DEPARTMENTS_VIEW_ALL: 'departments:view_all',
@@ -23,6 +24,7 @@ export const PERMISSIONS = {
   VOLUNTEERS_VIEW_DEPT: 'volunteers:view_dept',
   VOLUNTEERS_CREATE_EDIT_DEPT: 'volunteers:create_edit_dept',
   VOLUNTEERS_REVIEW_REGISTRATIONS: 'volunteers:review_registrations',
+  VOLUNTEERS_REVIEW_DEPARTMENT_CORRECTIONS: 'volunteers:review_department_corrections',
   VOLUNTEERS_SELF_PROFILE_EDIT: 'volunteers:self_profile_edit',
   BLOOD_CONNECT_VIEW: 'blood_connect:view',
   BATCHES_MANAGE: 'batches:manage',

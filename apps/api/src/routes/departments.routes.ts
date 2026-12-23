@@ -111,22 +111,40 @@ departmentsRouter.patch(
     if (updates.length === 0) throw new AppError(400, 'NO_CHANGES', 'No fields supplied.');
 
     params.push(id);
-    const updated = await req.db.query(
-      `UPDATE departments SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${params.length} RETURNING *`,
-      params,
-    );
-    if (!updated.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Department not found.');
-
-    await recordAuditLog(req.db, {
-      actorUserId: req.authUser!.id,
-      action: 'DEPARTMENT_UPDATED',
-      entityType: 'department',
-      entityId: id,
-      metadata: input,
-      req,
+    const updated = await req.db.withTransaction(async (tx) => {
+      const result = await tx.query(
+        `UPDATE departments SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${params.length} RETURNING *`,
+        params,
+      );
+      if (!result.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Department not found.');
+      if (input.status === 'INACTIVE') {
+        const cancelled = await tx.query<{ id: string; user_id: string | null }>(
+          `UPDATE department_correction_requests r
+           SET status = 'REJECTED', decided_at = NOW(), decision_message = 'The receiving department was deactivated.'
+           FROM volunteers v
+           WHERE r.volunteer_id = v.id AND r.status = 'PENDING' AND r.requested_department_id = $1
+           RETURNING r.id, v.user_id`, [id],
+        );
+        for (const request of cancelled.rows) {
+          if (request.user_id) await tx.query(
+            `INSERT INTO notifications (user_id, title, message, type)
+             VALUES ($1, 'Department correction closed', 'The receiving department was deactivated. You may submit a new request to an active department.', 'INFO')`,
+            [request.user_id],
+          );
+        }
+      }
+      await recordAuditLog(tx, {
+        actorUserId: req.authUser!.id,
+        action: 'DEPARTMENT_UPDATED',
+        entityType: 'department',
+        entityId: id,
+        metadata: input,
+        req,
+      });
+      return result.rows[0];
     });
 
-    res.json({ success: true, data: updated.rows[0] });
+    res.json({ success: true, data: updated });
   }),
 );
 

@@ -17,14 +17,13 @@ import { PERMISSIONS, ROLES } from '@yrc/shared';
 export function UsersPage() {
   const { user: currentUser, hasPermission } = useAuth();
   const canManageAllUsers = hasPermission(PERMISSIONS.USERS_MANAGE);
-  const canReviewScopedUsers = currentUser?.role === ROLES.DEPARTMENT_ADMIN
-    && hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED);
+  const canDeleteAssignedUsers = currentUser?.role === ROLES.DEPARTMENT_ADMIN
+    && hasPermission(PERMISSIONS.USERS_DELETE_ASSIGNED);
   const [users, setUsers] = useState<any[]>([]);
   const [departments, setDepartments] = useState<any[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<any | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
-  const [deletePassword, setDeletePassword] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [creating, setCreating] = useState(false);
   const [actionUserId, setActionUserId] = useState<string | null>(null);
@@ -33,7 +32,6 @@ export function UsersPage() {
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
   const [deleteImpact, setDeleteImpact] = useState<any | null>(null);
-  const [deleteReason, setDeleteReason] = useState('');
   const [loadingDeleteImpact, setLoadingDeleteImpact] = useState(false);
   const [deleteImpactError, setDeleteImpactError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -121,8 +119,6 @@ export function UsersPage() {
     if (loadingDeleteImpact || deleting) return;
     setDeleteTarget(u);
     setDeleteConfirmation('');
-    setDeletePassword('');
-    setDeleteReason('');
     setDeleteImpact(null);
     setDeleteImpactError(null);
     setDeleteError(null);
@@ -138,19 +134,17 @@ export function UsersPage() {
   };
 
   const permanentlyDeleteUser = async () => {
-    if (deleting || loadingDeleteImpact || !deleteImpact || !deleteTarget || deleteReason.trim().length < 10 || !deletePassword
+    if (deleting || loadingDeleteImpact || !deleteImpact || !deleteTarget
       || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()) return;
     setError(null);
     setDeleteError(null);
     setDeleteSuccess(null);
     setDeleting(true);
     try {
-      await api.delete(`/users/${deleteTarget.id}`, { reason: deleteReason.trim(), currentPassword: deletePassword });
+      await api.delete(`/users/${deleteTarget.id}`);
       setDeleteSuccess('Account permanently deleted.');
       setDeleteTarget(null);
       setDeleteConfirmation('');
-      setDeleteReason('');
-      setDeletePassword('');
       setDeleteImpact(null);
       await load();
     } catch (err) {
@@ -245,7 +239,7 @@ export function UsersPage() {
                         </>
                       )}
                     </button></>}
-                    {(canManageAllUsers || canReviewScopedUsers) && <button
+                    {(canManageAllUsers || canDeleteAssignedUsers) && <button
                       type="button"
                       onClick={() => void reviewDeletion(u)}
                       disabled={u.id === currentUser?.id || actionUserId !== null || deleting || loadingDeleteImpact}
@@ -289,8 +283,6 @@ export function UsersPage() {
           if (deleting || loadingDeleteImpact) return;
           setDeleteTarget(null);
           setDeleteConfirmation('');
-          setDeletePassword('');
-          setDeleteReason('');
           setDeleteImpact(null);
         }}
         title="Permanently Delete Account"
@@ -300,7 +292,7 @@ export function UsersPage() {
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-100">
               <p className="font-semibold">This action cannot be undone.</p>
               <p className="mt-1 text-xs text-rose-100/80">
-                The login account and credentials will be permanently removed. Required institutional history and certificate files will be retained; linked personal identity will be redacted where retention requires it. No files are deleted. Verify with your current password to continue.
+                The login account, its volunteer profile and all exclusively owned records will be permanently removed. Shared institutional records, event documents and convenor contact cards remain. This action cannot be undone.
               </p>
             </div>
             {loadingDeleteImpact && <div role="status" className="rounded-lg border border-white/10 p-3 text-sm text-zinc-300">Loading account and retained-record review…</div>}
@@ -309,7 +301,7 @@ export function UsersPage() {
               <p className="font-semibold text-white">Account review</p>
               <p className="mt-1">{deleteImpact.account.fullName} · {deleteImpact.account.roleCode} · {deleteImpact.account.status}</p>
               <p className="mt-1">Department: {deleteImpact.account.departments.map((d: any) => d.departmentName).join(', ') || 'None'}</p>
-              <p className="mt-1">Volunteer profile: {deleteImpact.account.hasVolunteerProfile ? 'Retained and anonymised' : 'Not associated'}</p>
+              <p className="mt-1">Volunteer profile: {deleteImpact.account.hasVolunteerProfile ? 'Will be permanently deleted with its exclusively owned records' : 'Not associated'}</p>
               <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
                 {Object.entries({
                   Applications: deleteImpact.counts.applications,
@@ -319,7 +311,6 @@ export function UsersPage() {
                   'Event participation': deleteImpact.counts.eventParticipation,
                   Activities: deleteImpact.counts.activities,
                   Eligibility: deleteImpact.counts.eligibility,
-                  Certificates: deleteImpact.counts.certificates,
                   'Department assignments': deleteImpact.counts.departmentAssignments,
                   'Event coordinator assignments': deleteImpact.counts.eventCoordinatorAssignments,
                   'Uploaded file references': deleteImpact.counts.uploadedFiles,
@@ -330,20 +321,6 @@ export function UsersPage() {
               </div>
             </div>}
             {deleteError && <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/15 p-3 text-sm text-rose-100">{deleteError}</div>}
-            <label className="block text-xs font-medium text-zinc-300">
-              Current password
-              <input
-                type="password"
-                autoComplete="current-password"
-                value={deletePassword}
-                onChange={(event) => setDeletePassword(event.target.value)}
-                className={`${inputCls} mt-2`}
-              />
-            </label>
-            <label className="block text-xs font-medium text-zinc-300">
-              Mandatory deletion reason (10–1000 characters)
-              <textarea rows={3} maxLength={1000} value={deleteReason} onChange={(event) => setDeleteReason(event.target.value)} className={`${inputCls} mt-2`} />
-            </label>
             <label className="block text-xs font-medium text-zinc-300">
               Type <span className="font-mono text-white">{deleteTarget.email}</span> to confirm
               <input
@@ -361,8 +338,6 @@ export function UsersPage() {
                 onClick={() => {
                   setDeleteTarget(null);
                   setDeleteConfirmation('');
-                  setDeleteReason('');
-                  setDeletePassword('');
                   setDeleteImpact(null);
                 }}
                 className={btnSecondaryCls}
@@ -371,7 +346,7 @@ export function UsersPage() {
               </button>
               <button
                 type="button"
-                disabled={deleting || loadingDeleteImpact || !deleteImpact || deleteReason.trim().length < 10 || !deletePassword || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()}
+                disabled={deleting || loadingDeleteImpact || !deleteImpact || deleteConfirmation.trim().toLowerCase() !== deleteTarget.email.toLowerCase()}
                 onClick={() => void permanentlyDeleteUser()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
               >

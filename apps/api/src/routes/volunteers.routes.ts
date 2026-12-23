@@ -19,7 +19,191 @@ import { lockRegistrationDetails, normalizeMobileNumber } from '../utils/registr
 
 export const volunteersRouter = Router();
 
+function receivingLeaderScopeSql(departmentParameter: string): string { return `
+  SELECT DISTINCT leader.id
+  FROM users leader JOIN roles leader_role ON leader_role.id = leader.role_id AND leader_role.code = 'DEPARTMENT_LEADER'
+  JOIN department_assignments da ON da.user_id = leader.id AND da.is_active = TRUE
+  JOIN roles assignment_role ON assignment_role.id = da.role_id AND assignment_role.code = 'DEPARTMENT_LEADER'
+  WHERE leader.status = 'ACTIVE' AND da.department_id = ${departmentParameter}
+  UNION
+  SELECT DISTINCT leader.id
+  FROM users leader JOIN roles leader_role ON leader_role.id = leader.role_id AND leader_role.code = 'DEPARTMENT_LEADER'
+  JOIN department_assignments da ON da.user_id = leader.id AND da.is_active = TRUE
+  JOIN roles assignment_role ON assignment_role.id = da.role_id AND assignment_role.code = 'DEPARTMENT_LEADER'
+  JOIN department_access_group_members assigned ON assigned.department_id = da.department_id AND assigned.role_id = da.role_id
+  JOIN department_access_group_members receiving ON receiving.group_code = assigned.group_code AND receiving.role_id = da.role_id
+  WHERE leader.status = 'ACTIVE' AND receiving.department_id = ${departmentParameter}`; }
+
 volunteersRouter.use(requireAuth);
+
+// Volunteers may ask to move to a different department. The request does not
+// change their current scope until a leader of the receiving department approves.
+volunteersRouter.post('/department-corrections', asyncHandler(async (req, res) => {
+  if (req.authUser!.role !== ROLES.VOLUNTEER || !req.authUser!.volunteerId) {
+    throw new AppError(403, 'FORBIDDEN', 'Only volunteers can request a department correction.');
+  }
+  const input = z.object({ requestedDepartmentId: z.string().uuid() }).parse(req.body);
+  const result = await req.db.withTransaction(async (tx) => {
+    // Lock the destination first, matching approval/deactivation order. This
+    // prevents volunteer->department / department->volunteer deadlocks.
+    const target = await tx.query<{ id: string }>(
+      "SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR UPDATE",
+      [input.requestedDepartmentId],
+    );
+    if (!target.rows[0]) throw new AppError(400, 'INVALID_DEPARTMENT', 'Select an active department.');
+    const volunteer = await tx.query<{ department_id: string }>(
+      'SELECT department_id FROM volunteers WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [req.authUser!.volunteerId, req.authUser!.id],
+    );
+    if (!volunteer.rows[0]) throw new AppError(404, 'VOLUNTEER_NOT_FOUND', 'Volunteer profile not found.');
+    if (volunteer.rows[0].department_id === input.requestedDepartmentId) {
+      throw new AppError(400, 'SAME_DEPARTMENT', 'Your profile is already assigned to that department.');
+    }
+    const pending = await tx.query<{ id: string }>(
+      "SELECT id FROM department_correction_requests WHERE volunteer_id = $1 AND status = 'PENDING'",
+      [req.authUser!.volunteerId],
+    );
+    if (pending.rows[0]) throw new AppError(409, 'DEPARTMENT_CORRECTION_PENDING', 'You already have a department correction request awaiting review.');
+    const created = await tx.query<{ id: string }>(
+      'INSERT INTO department_correction_requests (volunteer_id, current_department_id, requested_department_id) VALUES ($1, $2, $3) RETURNING id',
+      [req.authUser!.volunteerId, volunteer.rows[0].department_id, input.requestedDepartmentId],
+    );
+    const notifiedLeaders = await tx.query<{ id: string }>(
+      `INSERT INTO notifications (user_id, title, message, type, link)
+       SELECT leaders.id, 'Department correction request', 'A volunteer requested to join your department.', 'INFO', '/volunteers'
+       FROM (${receivingLeaderScopeSql('$1')}) leaders RETURNING id`,
+      [input.requestedDepartmentId],
+    );
+    if (!notifiedLeaders.rows.length) {
+      throw new AppError(409, 'NO_RECEIVING_LEADER', 'The receiving department has no active Department Leader to review this request.');
+    }
+    return created.rows[0].id;
+  });
+  res.status(201).json({ success: true, data: { id: result }, message: 'Department correction request submitted.' });
+}));
+
+volunteersRouter.get('/department-corrections/mine', asyncHandler(async (req, res) => {
+  if (req.authUser!.role !== ROLES.VOLUNTEER || !req.authUser!.volunteerId) {
+    throw new AppError(403, 'FORBIDDEN', 'Only volunteers can view their department correction requests.');
+  }
+  const rows = await req.db.query(
+    `SELECT r.id, r.status, r.submitted_at, r.decided_at, r.decision_message,
+            requested.id AS requested_department_id, requested.name AS requested_department_name
+     FROM department_correction_requests r JOIN departments requested ON requested.id = r.requested_department_id
+     WHERE r.volunteer_id = $1 ORDER BY r.submitted_at DESC`,
+    [req.authUser!.volunteerId],
+  );
+  res.json({ success: true, data: rows.rows });
+}));
+
+volunteersRouter.get('/department-corrections/inbox', asyncHandler(async (req, res) => {
+  const oversight = isSuperAdmin(req.authUser!);
+  if (!oversight && (req.authUser!.role !== ROLES.DEPARTMENT_LEADER
+    || !req.authUser!.permissions.includes(PERMISSIONS.VOLUNTEERS_REVIEW_DEPARTMENT_CORRECTIONS))) {
+    throw new AppError(403, 'FORBIDDEN', 'Only receiving department leaders may review these requests.');
+  }
+  const rows = await req.db.query(
+    `SELECT r.id, r.submitted_at, r.decision_message,
+            v.id AS volunteer_id, v.full_name, v.registration_number, v.department_id AS current_department_id,
+            current.name AS current_department_name,
+            target.id AS requested_department_id, target.name AS requested_department_name
+     FROM department_correction_requests r
+     JOIN volunteers v ON v.id = r.volunteer_id
+     JOIN departments current ON current.id = v.department_id
+     JOIN departments target ON target.id = r.requested_department_id
+     WHERE r.status = 'PENDING' AND ($2::boolean OR EXISTS (
+       SELECT 1 FROM users leader
+       JOIN roles leader_role ON leader_role.id = leader.role_id AND leader_role.code = 'DEPARTMENT_LEADER'
+       JOIN department_assignments da ON da.user_id = leader.id AND da.is_active = TRUE
+       JOIN roles assignment_role ON assignment_role.id = da.role_id AND assignment_role.code = 'DEPARTMENT_LEADER'
+       WHERE leader.id = $1 AND leader.status = 'ACTIVE' AND da.department_id = r.requested_department_id
+       UNION
+       SELECT 1 FROM users leader
+       JOIN roles leader_role ON leader_role.id = leader.role_id AND leader_role.code = 'DEPARTMENT_LEADER'
+       JOIN department_assignments da ON da.user_id = leader.id AND da.is_active = TRUE
+       JOIN roles assignment_role ON assignment_role.id = da.role_id AND assignment_role.code = 'DEPARTMENT_LEADER'
+       JOIN department_access_group_members assigned ON assigned.department_id = da.department_id AND assigned.role_id = da.role_id
+       JOIN department_access_group_members receiving ON receiving.group_code = assigned.group_code AND receiving.role_id = da.role_id
+       WHERE leader.id = $1 AND leader.status = 'ACTIVE' AND receiving.department_id = r.requested_department_id
+     ))
+     ORDER BY r.submitted_at ASC`,
+    [req.authUser!.id, oversight],
+  );
+  res.json({ success: true, data: rows.rows });
+}));
+
+volunteersRouter.post('/department-corrections/:id/decision', asyncHandler(async (req, res) => {
+  if (req.authUser!.role !== ROLES.DEPARTMENT_LEADER
+    || !req.authUser!.permissions.includes(PERMISSIONS.VOLUNTEERS_REVIEW_DEPARTMENT_CORRECTIONS)) {
+    throw new AppError(403, 'FORBIDDEN', 'Only department leaders can review these requests.');
+  }
+  const requestId = z.string().uuid().parse(req.params.id);
+  const input = z.object({ decision: z.enum(['APPROVED', 'REJECTED']), message: z.string().trim().max(500).optional() }).parse(req.body);
+  await req.db.withTransaction(async (tx) => {
+    const targetPreview = await tx.query<{ requested_department_id: string }>(
+      'SELECT requested_department_id FROM department_correction_requests WHERE id = $1', [requestId],
+    );
+    if (!targetPreview.rows[0]) throw new AppError(404, 'REQUEST_NOT_FOUND', 'Department correction request not found.');
+    // Lock the receiving department before the request row. Deactivation uses
+    // the same lock order, avoiding a request/department deadlock.
+    const receivingDepartment = await tx.query<{ id: string; status: string }>(
+      'SELECT id, status FROM departments WHERE id = $1 FOR UPDATE', [targetPreview.rows[0].requested_department_id],
+    );
+    if (!receivingDepartment.rows[0] || receivingDepartment.rows[0].status !== 'ACTIVE') {
+      throw new AppError(409, 'RECEIVING_DEPARTMENT_INACTIVE', 'The receiving department is no longer active; this request cannot be approved.');
+    }
+    const request = await tx.query<{ volunteer_id: string; current_department_id: string; actual_department_id: string; requested_department_id: string; status: string; user_id: string | null }>(
+      `SELECT r.volunteer_id, r.current_department_id, v.department_id AS actual_department_id, r.requested_department_id, r.status, v.user_id
+       FROM department_correction_requests r JOIN volunteers v ON v.id = r.volunteer_id
+       WHERE r.id = $1 FOR UPDATE OF r, v`, [requestId],
+    );
+    const row = request.rows[0];
+    if (!row) throw new AppError(404, 'REQUEST_NOT_FOUND', 'Department correction request not found.');
+    if (row.status !== 'PENDING') throw new AppError(409, 'REQUEST_ALREADY_DECIDED', 'This request has already been decided.');
+    if (row.current_department_id !== row.actual_department_id) throw new AppError(409, 'DEPARTMENT_CHANGED', 'The volunteer department changed after this request was submitted.');
+    if (row.requested_department_id !== receivingDepartment.rows[0].id) throw new AppError(409, 'REQUEST_CHANGED', 'The receiving department changed during review. Reload the request and try again.');
+    if (row.user_id === req.authUser!.id) throw new AppError(403, 'SELF_APPROVAL_BLOCKED', 'You cannot decide your own department correction request.');
+    const directLeader = await tx.query<{ id: string }>(
+      `SELECT da.id FROM department_assignments da
+       JOIN roles assignment_role ON assignment_role.id = da.role_id AND assignment_role.code = 'DEPARTMENT_LEADER'
+       JOIN users leader ON leader.id = da.user_id AND leader.status = 'ACTIVE'
+       JOIN roles leader_role ON leader_role.id = leader.role_id AND leader_role.code = 'DEPARTMENT_LEADER'
+       WHERE da.user_id = $1 AND da.department_id = $2 AND da.is_active = TRUE
+       FOR UPDATE OF da, leader`, [req.authUser!.id, row.requested_department_id],
+    );
+    const sharedLeader = directLeader.rows[0] ? directLeader : await tx.query<{ id: string }>(
+      `SELECT da.id FROM department_assignments da
+       JOIN roles assignment_role ON assignment_role.id = da.role_id AND assignment_role.code = 'DEPARTMENT_LEADER'
+       JOIN users leader ON leader.id = da.user_id AND leader.status = 'ACTIVE'
+       JOIN roles leader_role ON leader_role.id = leader.role_id AND leader_role.code = 'DEPARTMENT_LEADER'
+       JOIN department_access_group_members assigned ON assigned.department_id = da.department_id AND assigned.role_id = da.role_id
+       JOIN department_access_group_members receiving ON receiving.group_code = assigned.group_code AND receiving.role_id = da.role_id
+       WHERE da.user_id = $1 AND receiving.department_id = $2 AND da.is_active = TRUE
+       FOR UPDATE OF da, leader`, [req.authUser!.id, row.requested_department_id],
+    );
+    if (!sharedLeader.rows[0]) throw new AppError(403, 'FORBIDDEN', 'Only an active leader assigned to the receiving department may decide this request.');
+    if (input.decision === 'APPROVED') {
+      await tx.query('UPDATE volunteers SET department_id = $1, updated_at = NOW() WHERE id = $2', [row.requested_department_id, row.volunteer_id]);
+    }
+    await tx.query(
+      `UPDATE department_correction_requests
+       SET status = $1, decided_at = NOW(), decided_by = $2, decision_message = $3 WHERE id = $4`,
+      [input.decision, req.authUser!.id, input.message ?? null, requestId],
+    );
+    if (row.user_id) {
+      await tx.query(
+        'INSERT INTO notifications (user_id, title, message, type) VALUES ($1, $2, $3, $4)',
+        [row.user_id, `Department correction ${input.decision.toLowerCase()}`, input.message?.trim() || `Your request to change departments was ${input.decision.toLowerCase()}.`, 'INFO'],
+      );
+    }
+    await recordAuditLog(tx, {
+      actorUserId: req.authUser!.id, action: `DEPARTMENT_CORRECTION_${input.decision}`,
+      entityType: 'department_correction_request', entityId: requestId,
+      metadata: { volunteerId: row.volunteer_id, requestedDepartmentId: row.requested_department_id, message: input.message ?? null }, req,
+    });
+  });
+  res.json({ success: true, message: `Department correction request ${input.decision.toLowerCase()}.` });
+}));
 
 // List/search volunteers (strictly scoped by department unless Super Admin)
 volunteersRouter.get(

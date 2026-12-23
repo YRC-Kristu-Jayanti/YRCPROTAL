@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { FileSpreadsheet, Plus, Search, UserCheck, UserX } from 'lucide-react';
-import { PERMISSIONS } from '@yrc/shared';
+import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, api } from '../lib/api';
 import {
@@ -17,9 +17,11 @@ import { DepartmentPicker } from '../components/ui/DepartmentPicker';
 
 export function VolunteersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
   const [volunteers, setVolunteers] = useState<any[]>([]);
   const [pendingRegistrations, setPendingRegistrations] = useState<any[]>([]);
+  const [departmentCorrectionRequests, setDepartmentCorrectionRequests] = useState<any[]>([]);
+  const [processingCorrectionId, setProcessingCorrectionId] = useState<string | null>(null);
   const pendingRegistrationsRequestRef = useRef(0);
   const [showPendingRegistrations, setShowPendingRegistrations] = useState(false);
   const [processingRegistrationId, setProcessingRegistrationId] = useState<string | null>(null);
@@ -52,6 +54,37 @@ export function VolunteersPage() {
   });
 
   const canReviewRegistrations = hasPermission(PERMISSIONS.VOLUNTEERS_REVIEW_REGISTRATIONS);
+  const canReviewDepartmentCorrections = user?.role === ROLES.SUPER_ADMIN
+    || hasPermission(PERMISSIONS.VOLUNTEERS_REVIEW_DEPARTMENT_CORRECTIONS);
+  const canDecideDepartmentCorrections = user?.role === ROLES.DEPARTMENT_LEADER
+    && hasPermission(PERMISSIONS.VOLUNTEERS_REVIEW_DEPARTMENT_CORRECTIONS);
+
+  const loadDepartmentCorrectionRequests = useCallback(async () => {
+    if (!canReviewDepartmentCorrections) return;
+    try {
+      setDepartmentCorrectionRequests(await api.get<any[]>('/volunteers/department-corrections/inbox'));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to load department correction requests.');
+    }
+  }, [canReviewDepartmentCorrections]);
+
+  const reviewDepartmentCorrection = async (request: any, decision: 'APPROVED' | 'REJECTED') => {
+    if (processingCorrectionId) return;
+    const confirmText = decision === 'APPROVED'
+      ? `Approve the move to ${request.requested_department_name} for ${request.full_name}?`
+      : `Reject the department correction request from ${request.full_name}?`;
+    if (!window.confirm(confirmText)) return;
+    setProcessingCorrectionId(request.id);
+    setError(null);
+    try {
+      await api.post(`/volunteers/department-corrections/${request.id}/decision`, { decision });
+      await Promise.all([loadDepartmentCorrectionRequests(), loadVolunteers()]);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not decide this department correction request.');
+    } finally {
+      setProcessingCorrectionId(null);
+    }
+  };
 
   const loadVolunteers = useCallback(() => {
     const q = new URLSearchParams();
@@ -103,6 +136,10 @@ export function VolunteersPage() {
   useEffect(() => {
     void loadPendingRegistrations();
   }, [loadPendingRegistrations]);
+
+  useEffect(() => {
+    void loadDepartmentCorrectionRequests();
+  }, [loadDepartmentCorrectionRequests]);
 
   useEffect(() => () => {
     pendingRegistrationsRequestRef.current += 1;
@@ -224,6 +261,24 @@ export function VolunteersPage() {
           <button type="button" onClick={() => { void loadPendingRegistrations(); void loadVolunteers(); }} className="underline underline-offset-2">Retry refresh</button>
         </div>
       )}
+
+      {canReviewDepartmentCorrections && <GlassCard>
+        <div className="mb-4">
+          <h2 className="font-display font-bold text-white">Department Correction Requests</h2>
+          <p className="mt-1 text-xs text-zinc-400">Only requests addressed to departments in your assigned leader scope appear here.</p>
+        </div>
+        {departmentCorrectionRequests.length === 0 ? <p className="text-sm text-zinc-500">No requests are awaiting review.</p> :
+          <div className="space-y-3">{departmentCorrectionRequests.map((request) => <div key={request.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+            <div className="text-xs">
+              <p className="font-semibold text-white">{request.full_name} <span className="font-mono text-amber-300">{request.registration_number}</span></p>
+              <p className="mt-1 text-zinc-400">{request.current_department_name} → {request.requested_department_name}</p>
+            </div>
+            {canDecideDepartmentCorrections ? <div className="flex gap-2">
+              <button type="button" disabled={processingCorrectionId !== null} onClick={() => void reviewDepartmentCorrection(request, 'REJECTED')} className={`${btnSecondaryCls} text-rose-300 disabled:opacity-50`}>{processingCorrectionId === request.id ? 'Working…' : 'Reject'}</button>
+              <button type="button" disabled={processingCorrectionId !== null} onClick={() => void reviewDepartmentCorrection(request, 'APPROVED')} className={`${btnPrimaryCls} disabled:opacity-50`}>Approve</button>
+            </div> : <span className="text-xs text-zinc-500">View only · decisions are reserved for the receiving Department Leader</span>}
+          </div>)}</div>}
+      </GlassCard>}
 
       {showPendingRegistrations && canReviewRegistrations && (
         <GlassCard>

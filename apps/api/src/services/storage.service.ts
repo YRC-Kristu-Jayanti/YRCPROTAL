@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { GetBucketAclCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetBucketAclCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { env } from '../config/env.js';
 
 export type StorageProvider = 'local' | 'neon';
@@ -11,7 +11,9 @@ export interface StorageService {
   assertAvailable(): Promise<void>;
   put(key: string, bytes: Buffer, contentType: string, sha256: string): Promise<void>;
   get(key: string): Promise<Buffer>;
+  delete(key: string): Promise<void>;
   getLegacy(storagePath: string): Promise<Buffer>;
+  deleteLegacy(storagePath: string, allowMissing?: boolean): Promise<void>;
 }
 
 export function sha256Hex(bytes: Buffer): string {
@@ -93,17 +95,35 @@ export class LocalFilesystemStorageService implements StorageService {
     }
   }
 
+  async delete(key: string): Promise<void> {
+    await fs.rm(path.resolve(this.root, assertSafeKey(key)), { force: true });
+  }
+
   async getLegacy(storagePath: string): Promise<Buffer> {
-    if (!path.isAbsolute(storagePath)) throw new StorageObjectNotFoundError();
-    const candidate = path.resolve(storagePath);
-    const allowedRoots = [this.root, env.uploadDir, '/tmp/yrc-uploads'];
-    if (!allowedRoots.some((root) => isWithin(root, candidate))) throw new StorageObjectNotFoundError();
+    const candidate = this.resolveLegacy(storagePath);
     try {
       return await fs.readFile(candidate);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StorageObjectNotFoundError();
       throw error;
     }
+  }
+
+  async deleteLegacy(storagePath: string, allowMissing = false): Promise<void> {
+    try {
+      await fs.rm(this.resolveLegacy(storagePath), { force: allowMissing });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StorageObjectNotFoundError();
+      throw error;
+    }
+  }
+
+  private resolveLegacy(storagePath: string): string {
+    if (!path.isAbsolute(storagePath)) throw new StorageObjectNotFoundError();
+    const candidate = path.resolve(storagePath);
+    const allowedRoots = [this.root, env.uploadDir, '/tmp/yrc-uploads'];
+    if (!allowedRoots.some((root) => isWithin(root, candidate))) throw new StorageObjectNotFoundError();
+    return candidate;
   }
 }
 
@@ -115,8 +135,9 @@ export class NeonObjectStorageService implements StorageService {
   constructor(
     private readonly bucket: string,
     config: { endpoint: string; region: string; accessKeyId: string; secretAccessKey: string },
+    client?: S3Client,
   ) {
-    this.client = new S3Client({
+    this.client = client ?? new S3Client({
       endpoint: config.endpoint,
       region: config.region,
       forcePathStyle: true,
@@ -155,18 +176,34 @@ export class NeonObjectStorageService implements StorageService {
     }
   }
 
+  async delete(key: string): Promise<void> {
+    await this.assertPrivateBucket();
+    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: assertSafeKey(key) }));
+  }
+
   async getLegacy(storagePath: string): Promise<Buffer> {
     return new LocalFilesystemStorageService(env.uploadDir).getLegacy(storagePath);
   }
 
+  async deleteLegacy(storagePath: string, allowMissing = false): Promise<void> {
+    await new LocalFilesystemStorageService(env.uploadDir).deleteLegacy(storagePath, allowMissing);
+  }
+
   private async assertPrivateBucket(): Promise<void> {
-    this.privateBucketCheck ??= this.client.send(new GetBucketAclCommand({ Bucket: this.bucket })).then((acl) => {
+    const pending = this.privateBucketCheck ?? this.client.send(new GetBucketAclCommand({ Bucket: this.bucket })).then((acl) => {
       const publicGrant = (acl.Grants ?? []).some((grant) =>
         grant.Grantee?.URI === 'http://acs.amazonaws.com/groups/global/AllUsers'
         || grant.Grantee?.URI === 'http://acs.amazonaws.com/groups/global/AuthenticatedUsers');
       if (publicGrant) throw new StorageUnavailableError();
     });
-    await this.privateBucketCheck;
+    this.privateBucketCheck = pending;
+    try {
+      await pending;
+    } catch (error) {
+      // A transient ACL/network failure must not poison a warm function instance.
+      if (this.privateBucketCheck === pending) this.privateBucketCheck = undefined;
+      throw error;
+    }
   }
 }
 
@@ -190,7 +227,9 @@ export function createStorageService(): StorageService {
       async assertAvailable() { throw new StorageUnavailableError(); },
       async put() { throw new StorageUnavailableError(); },
       async get() { throw new StorageUnavailableError(); },
+      async delete() { throw new StorageUnavailableError(); },
       getLegacy: (storagePath) => new LocalFilesystemStorageService(env.uploadDir).getLegacy(storagePath),
+      async deleteLegacy() { throw new StorageUnavailableError(); },
     };
   }
   return new NeonObjectStorageService(env.storageBucket, {

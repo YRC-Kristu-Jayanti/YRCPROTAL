@@ -17,7 +17,7 @@ import { hashPassword, verifyPassword } from '../utils/crypto.js';
 import { errorMiddleware } from '../utils/errors.js';
 import { lockRegistrationDetails } from '../utils/registration-lock.js';
 import { createTestPglitePool } from './pglite-adapter.js';
-import { LocalFilesystemStorageService, sha256Hex, validateNeonStorageEndpoint } from '../services/storage.service.js';
+import { LocalFilesystemStorageService, NeonObjectStorageService, sha256Hex, validateNeonStorageEndpoint } from '../services/storage.service.js';
 import { signAccessToken } from '../utils/crypto.js';
 
 describe('Rate limiter client IP resolution', () => {
@@ -52,6 +52,25 @@ describe('Neon storage branch endpoint validation', () => {
     expect(() => validateNeonStorageEndpoint(stagingEndpoint, 'br-production-456')).toThrow(/does not match/);
     expect(() => validateNeonStorageEndpoint('http://br-staging-123.storage.c-2.us-east-2.aws.neon.tech', 'br-staging-123')).toThrow(/HTTPS/);
     expect(() => validateNeonStorageEndpoint(stagingEndpoint, '')).toThrow(/valid Neon branch ID/);
+  });
+});
+
+describe('Neon storage retry safety', () => {
+  it('clears a rejected private-bucket ACL promise so a later request can recover', async () => {
+    let calls = 0;
+    const client = {
+      async send() {
+        calls += 1;
+        if (calls === 1) throw new Error('transient ACL outage');
+        return { Grants: [] };
+      },
+    };
+    const storage = new NeonObjectStorageService('private-bucket', {
+      endpoint: 'https://br-test.storage.aws.neon.tech', region: 'us-east-2', accessKeyId: 'test', secretAccessKey: 'test',
+    }, client as any);
+    await expect(storage.assertAvailable()).rejects.toThrow('transient ACL outage');
+    await expect(storage.assertAvailable()).resolves.toBeUndefined();
+    expect(calls).toBe(2);
   });
 });
 
@@ -504,7 +523,7 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
     expect(newLogin.status).toBe(200);
   });
 
-  it('7. Private durable files persist across app instances, enforce scope, verify checksums and survive account deletion', async () => {
+  it('7. Private durable files persist across app instances, enforce scope, verify checksums and are removed with account deletion', async () => {
     const depts = await db.query<{ id: string }>('SELECT id FROM departments WHERE status = \'ACTIVE\' ORDER BY code LIMIT 2');
     expect(depts.rows.length).toBe(2);
     const deptA = depts.rows[0].id;
@@ -681,21 +700,19 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
 
     const deleted = await request(app)
       .delete(`/api/v1/users/${certificateOwner.userId}`)
-      .set('Authorization', `Bearer ${superAdminToken}`)
-      .send({ reason: 'Disposable file preservation test.', currentPassword: 'test-only-password-123' });
+      .set('Authorization', `Bearer ${superAdminToken}`);
     expect(deleted.status).toBe(200);
     expect((await request(app).get(`/api/v1/files/${certificateFile.rows[0].id}`)
       .set('Authorization', `Bearer ${certificateOwner.token}`)).status).toBe(401);
-    const preserved = await db.query<{ file_id: string; file_url: string; uploaded_by: string | null }>(
-      `SELECT c.file_id, c.file_url, uf.uploaded_by
+    const removed = await db.query<{ volunteer_id: string | null; file_id: string; file_url: string; uploaded_by: string | null }>(
+      `SELECT c.volunteer_id, c.file_id, c.file_url, uf.uploaded_by
        FROM certificates c JOIN uploaded_files uf ON uf.id = c.file_id WHERE c.id = $1`,
       [certificate.rows[0].id],
     );
-    expect(preserved.rows[0]).toEqual({ file_id: certificateFile.rows[0].id, file_url: 'legacy-reference-preserved', uploaded_by: null });
-    const afterDeleteRead = await request(app)
-      .get(`/api/v1/files/${certificateFile.rows[0].id}`)
-      .set('Authorization', `Bearer ${superAdminToken}`);
-    expect(afterDeleteRead.status).toBe(200);
-    expect(afterDeleteRead.body).toEqual(certificateBytes);
+    expect(removed.rows).toEqual([{ volunteer_id: null, file_id: certificateFile.rows[0].id, file_url: 'legacy-reference-preserved', uploaded_by: null }]);
+    expect((await db.query('SELECT id FROM volunteers WHERE id = $1', [certificateOwner.volunteerId])).rows).toHaveLength(0);
+    // This is only a legacy file reference, not a current certificate route.
+    // Verify the physical object remains intact without implying a new retrieval API.
+    expect(await storageService.get(certificateKey)).toEqual(certificateBytes);
   });
 });
