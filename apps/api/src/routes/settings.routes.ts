@@ -36,6 +36,13 @@ settingsRouter.patch(
         'University name must permanently remain Kristu Jayanti University (KJU), Bengaluru.',
       );
     }
+    if (key.toLowerCase().includes('maintenance')) {
+      throw new AppError(
+        403,
+        'MAINTENANCE_SETTING_PROTECTED',
+        'Maintenance Mode must be managed exclusively through the dedicated Super Admin Maintenance endpoints.',
+      );
+    }
 
     const { value } = z.object({ value: z.unknown() }).parse(req.body);
     const updated = await req.db.query(

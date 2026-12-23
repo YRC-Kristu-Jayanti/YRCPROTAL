@@ -17,11 +17,13 @@ import { departmentsRouter } from './routes/departments.routes.js';
 import { diagnosticsRouter } from './routes/diagnostics.routes.js';
 import { eligibilityRouter } from './routes/eligibility.routes.js';
 import { eventsRouter } from './routes/events.routes.js';
+import { maintenanceRouter } from './routes/maintenance.routes.js';
 import { reportsRouter } from './routes/reports.routes.js';
 import { passwordResetsRouter } from './routes/password-resets.routes.js';
 import { settingsRouter } from './routes/settings.routes.js';
 import { usersRouter } from './routes/users.routes.js';
 import { volunteersRouter } from './routes/volunteers.routes.js';
+import { enforceMaintenanceMode, trackInFlightOperation } from './middleware/maintenance.js';
 import { AppError, errorMiddleware } from './utils/errors.js';
 
 export function resolveClientIp(req: express.Request): string {
@@ -171,8 +173,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
     try {
       await req.db.query('SELECT 1');
       // Keep this in sync with the latest schema required by the application.
-      // Migration 022 adds the Humanities notice table used by the client.
-      const requiredMigration = '022_humanities_department_restructure.sql';
+      // Migration 023 adds the platform-wide Maintenance Mode configuration table.
+      const requiredMigration = '023_maintenance_mode.sql';
       const migration = await req.db.query<{ filename: string }>(
         `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
         [requiredMigration],
@@ -206,6 +208,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
     }
   });
 
+  app.use('/api/v1', enforceMaintenanceMode, trackInFlightOperation);
+  app.use('/api/v1/maintenance', maintenanceRouter);
   app.use('/api/v1/auth', authRouter);
   app.use('/api/v1/users', usersRouter);
   app.use('/api/v1/password-resets', passwordResetsRouter);
