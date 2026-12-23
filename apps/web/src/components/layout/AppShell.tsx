@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { NavLink, useLocation, useNavigate, useOutlet } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -37,6 +37,12 @@ interface NavItem {
   show: boolean;
 }
 
+interface DepartmentRestructureNotice {
+  previous_department_code: string;
+  previous_department_name: string;
+  new_department_name: string;
+}
+
 export function AppShell() {
   const { user, volunteerProfile, logout, hasPermission, refreshUser } = useAuth();
   const navigate = useNavigate();
@@ -48,7 +54,47 @@ export function AppShell() {
   const [bloodGroupSaving, setBloodGroupSaving] = useState(false);
   const [bloodGroupDismissed, setBloodGroupDismissed] = useState(false);
   const [bloodGroupError, setBloodGroupError] = useState<string | null>(null);
+  const [departmentNotice, setDepartmentNotice] = useState<DepartmentRestructureNotice | null>(null);
+  const [departmentNoticeLoading, setDepartmentNoticeLoading] = useState(false);
+  const [departmentNoticeSaving, setDepartmentNoticeSaving] = useState(false);
+  const [departmentNoticeError, setDepartmentNoticeError] = useState<string | null>(null);
   const [unreadAnnouncements, setUnreadAnnouncements] = useState(0);
+
+  const loadDepartmentNotice = useCallback(async () => {
+    if (user?.role !== ROLES.VOLUNTEER || !user.volunteerId) {
+      setDepartmentNotice(null);
+      setDepartmentNoticeError(null);
+      return;
+    }
+    setDepartmentNoticeLoading(true);
+    setDepartmentNoticeError(null);
+    try {
+      const result = await api.get<{ notice: DepartmentRestructureNotice | null }>('/auth/department-restructure-notice');
+      setDepartmentNotice(result.notice);
+    } catch (err) {
+      setDepartmentNoticeError(err instanceof Error ? err.message : 'Unable to load the department update notice.');
+    } finally {
+      setDepartmentNoticeLoading(false);
+    }
+  }, [user?.role, user?.volunteerId]);
+
+  useEffect(() => {
+    void loadDepartmentNotice();
+  }, [loadDepartmentNotice]);
+
+  const acknowledgeDepartmentNotice = async () => {
+    if (!departmentNotice || departmentNoticeSaving) return;
+    setDepartmentNoticeSaving(true);
+    setDepartmentNoticeError(null);
+    try {
+      await api.post('/auth/department-restructure-notice/acknowledge', {});
+      setDepartmentNotice(null);
+    } catch (err) {
+      setDepartmentNoticeError(err instanceof Error ? err.message : 'Your acknowledgement could not be saved. Please retry.');
+    } finally {
+      setDepartmentNoticeSaving(false);
+    }
+  };
 
   useEffect(() => {
     setBloodGroupDismissed(false);
@@ -180,8 +226,8 @@ export function AppShell() {
       to: '/users',
       label: 'User Accounts',
       icon: <ShieldCheck className="w-4 h-4" />,
-      show: hasPermission(PERMISSIONS.USERS_MANAGE)
-        || (user?.role === ROLES.DEPARTMENT_ADMIN && hasPermission(PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED)),
+      show: hasPermission(PERMISSIONS.USERS_DELETE_ASSIGNED)
+        || (user?.role !== ROLES.DEPARTMENT_ADMIN && hasPermission(PERMISSIONS.USERS_MANAGE)),
     },
     {
       to: '/password-resets',
@@ -440,6 +486,28 @@ export function AppShell() {
             <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button type="button" onClick={() => setBloodGroupDismissed(true)} className="rounded-full border border-white/10 px-4 py-2.5 text-xs font-semibold text-zinc-300 hover:bg-white/[.06]">Remind me later</button>
               <button type="button" disabled={bloodGroupSaving} onClick={() => void handleBloodGroupSave()} className="rounded-full bg-rose-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-60">{bloodGroupSaving ? 'Saving…' : 'Save blood group'}</button>
+            </div>
+          </section>
+        </div>
+      )}
+      {(departmentNotice || departmentNoticeLoading || departmentNoticeError) && user.role === ROLES.VOLUNTEER && (
+        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
+          <section role="dialog" aria-modal="true" aria-labelledby="department-restructure-title" className="w-full max-w-lg rounded-3xl border border-rose-400/25 bg-[#171316] p-6 shadow-2xl">
+            <p className="text-[10px] font-semibold uppercase tracking-[.2em] text-rose-300">Department update</p>
+            <h2 id="department-restructure-title" className="mt-2 text-xl font-bold text-white">Your YRC department is now Humanities</h2>
+            {departmentNoticeLoading && <p role="status" className="mt-3 text-sm text-zinc-300">Loading your department update…</p>}
+            {departmentNotice && <p className="mt-3 text-sm leading-6 text-zinc-300">
+              Your previous department was <span className="font-semibold text-white">{departmentNotice.previous_department_name}</span> ({departmentNotice.previous_department_code}); it is now <span className="font-semibold text-white">{departmentNotice.new_department_name}</span>. Your registration and existing institutional records have been preserved.
+            </p>}
+            {departmentNoticeError && <p role="alert" className="mt-3 text-sm text-rose-200">{departmentNoticeError}</p>}
+            <div className="mt-6 flex justify-end">
+              {departmentNotice ? (
+                <button type="button" onClick={() => void acknowledgeDepartmentNotice()} disabled={departmentNoticeSaving} className="rounded-full bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-rose-500 disabled:opacity-60">
+                  {departmentNoticeSaving ? 'Saving…' : 'Continue'}
+                </button>
+              ) : departmentNoticeError ? (
+                <button type="button" onClick={() => void loadDepartmentNotice()} disabled={departmentNoticeLoading} className="rounded-full border border-white/15 px-4 py-2 text-sm text-white hover:bg-white/10 disabled:opacity-60">Retry</button>
+              ) : null}
             </div>
           </section>
         </div>

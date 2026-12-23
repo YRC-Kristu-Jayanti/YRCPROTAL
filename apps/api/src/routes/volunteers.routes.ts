@@ -615,6 +615,13 @@ volunteersRouter.post(
     const email = input.email.toLowerCase();
 
     const volunteerId = await req.db.withTransaction(async (tx) => {
+      const activeDepartment = await tx.query<{ id: string }>(
+        `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+        [input.departmentId],
+      );
+      if (!activeDepartment.rows[0]) {
+        throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Select an active department for a new volunteer registration.');
+      }
       await lockRegistrationDetails(tx, regNo, email, mobileNumber);
       const duplicate = await tx.query(
         `SELECT 1 WHERE
@@ -747,7 +754,7 @@ volunteersRouter.post(
     if (rows.length > 1000) throw new AppError(400, 'TOO_MANY_ROWS', 'Maximum 1000 rows per bulk import.');
 
     const [deptsRes, batchesRes, roleRes] = await Promise.all([
-      req.db.query<{ id: string; code: string; name: string }>(`SELECT id, code, name FROM departments`),
+      req.db.query<{ id: string; code: string; name: string }>(`SELECT id, code, name FROM departments WHERE status = 'ACTIVE'`),
       req.db.query<{ id: string; batch_code: string }>(
         `SELECT id, batch_code FROM academic_batches WHERE status IN ('ACTIVE', 'UPCOMING')`,
       ),
@@ -1002,6 +1009,15 @@ volunteersRouter.patch(
       const source = refreshedVolunteer.rows[0];
       if (!source) throw new AppError(404, 'NOT_FOUND', 'Volunteer not found.');
       assertDepartmentAccess(req.authUser!, source.department_id);
+      if (input.departmentId) {
+        const targetDepartment = await tx.query<{ id: string }>(
+          `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+          [input.departmentId],
+        );
+        if (!targetDepartment.rows[0]) {
+          throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Select an active department for a volunteer transfer.');
+        }
+      }
       if (!requestedBatchIds.includes(source.batch_id)) {
         throw new AppError(409, 'VOLUNTEER_BATCH_CHANGED', 'The volunteer batch changed during this update. Reload and retry.');
       }

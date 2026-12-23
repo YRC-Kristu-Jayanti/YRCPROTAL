@@ -40,13 +40,14 @@ announcementsRouter.get(
                     'batchId', at.batch_id,
                     'eventId', at.event_id
                   )
-                ) FILTER (WHERE at.id IS NOT NULL),
+                ) FILTER (WHERE at.id IS NOT NULL AND (at.department_id IS NULL OR target_department.status = 'ACTIVE')),
                 '[]'::json
               ) AS targets
        FROM announcements a
        LEFT JOIN users u ON u.id = a.created_by
        LEFT JOIN roles r ON r.id = u.role_id
        LEFT JOIN announcement_targets at ON at.announcement_id = a.id
+       LEFT JOIN departments target_department ON target_department.id = at.department_id
        LEFT JOIN announcement_reads ar ON ar.announcement_id = a.id AND ar.user_id = $1
        WHERE ($2::boolean OR (a.is_published = TRUE AND a.scheduled_at <= NOW() AND (a.expires_at IS NULL OR a.expires_at > NOW())))
        GROUP BY a.id, u.full_name, r.name, ar.user_id
@@ -96,6 +97,13 @@ announcementsRouter.post(
       }
       for (const dId of input.departmentIds) {
         assertDepartmentAccess(user, dId);
+      }
+      const activeDepartments = await req.db.query<{ id: string }>(
+        `SELECT id FROM departments WHERE id = ANY($1::uuid[]) AND status = 'ACTIVE'`,
+        [input.departmentIds],
+      );
+      if (activeDepartments.rows.length !== new Set(input.departmentIds).size) {
+        throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Announcements can target active departments only.');
       }
     }
 

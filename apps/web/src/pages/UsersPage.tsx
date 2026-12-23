@@ -16,8 +16,9 @@ import { PERMISSIONS, ROLES } from '@yrc/shared';
 
 export function UsersPage() {
   const { user: currentUser, hasPermission } = useAuth();
-  const canManageAllUsers = hasPermission(PERMISSIONS.USERS_MANAGE);
-  const canDeleteAssignedUsers = currentUser?.role === ROLES.DEPARTMENT_ADMIN
+  const canManageAllUsers = currentUser?.role !== ROLES.DEPARTMENT_ADMIN
+    && hasPermission(PERMISSIONS.USERS_MANAGE);
+  const canReviewScopedUsers = currentUser?.role === ROLES.DEPARTMENT_ADMIN
     && hasPermission(PERMISSIONS.USERS_DELETE_ASSIGNED);
   const [users, setUsers] = useState<any[]>([]);
   const [departments, setDepartments] = useState<any[]>([]);
@@ -239,7 +240,7 @@ export function UsersPage() {
                         </>
                       )}
                     </button></>}
-                    {(canManageAllUsers || canDeleteAssignedUsers) && <button
+                    {(canManageAllUsers || canReviewScopedUsers) && <button
                       type="button"
                       onClick={() => void reviewDeletion(u)}
                       disabled={u.id === currentUser?.id || actionUserId !== null || deleting || loadingDeleteImpact}

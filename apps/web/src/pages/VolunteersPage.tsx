@@ -117,7 +117,7 @@ export function VolunteersPage() {
       api.get<any[]>('/departments'),
       api.get<{ batches: any[]; semesterDefinitions: any[] }>('/batches'),
     ]).then(([depts, batchData]) => {
-      const scopedDepts = depts.filter((d) => d.isAssignedScope !== false || d.total_volunteers !== undefined);
+      const scopedDepts = depts.filter((d) => d.status === 'ACTIVE' && (d.isAssignedScope !== false || d.total_volunteers !== undefined));
       setDepartments(scopedDepts);
       setBatches(batchData.batches);
       setSemesters(batchData.semesterDefinitions);

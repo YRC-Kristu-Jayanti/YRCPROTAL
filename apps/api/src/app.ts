@@ -174,16 +174,25 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean; st
   app.get('/api/v1/health', async (req, res, next) => {
     try {
       await req.db.query('SELECT 1');
-      // Migration 020 adds durable-file metadata consumed by uploads and retrieval.
-      const requiredMigration = '020_durable_file_storage.sql';
-      const migration = await req.db.query<{ filename: string }>(
-        `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
-        [requiredMigration],
+      const requiredMigrations = [
+        '019_preserve_history_on_account_deletion.sql',
+        '020_durable_file_storage.sql',
+        '021_scoped_account_deletion_permission.sql',
+        '022_humanities_department_restructure.sql',
+        '023_account_deletion_and_department_corrections.sql',
+        '024_persistent_account_deletion_jobs.sql',
+        '025_detach_legacy_institutional_references.sql',
+      ];
+      const migrations = await req.db.query<{ filename: string }>(
+        `SELECT filename FROM schema_migrations WHERE filename = ANY($1::text[])`,
+        [requiredMigrations],
       );
-      if (!migration.rows[0]) {
+      const applied = new Set(migrations.rows.map((row) => row.filename));
+      const missing = requiredMigrations.filter((filename) => !applied.has(filename));
+      if (missing.length > 0) {
         res.status(503).json({
           success: false,
-          error: { code: 'DATABASE_MIGRATIONS_PENDING', message: 'Database setup is incomplete. Apply the latest migrations before signing in.' },
+          error: { code: 'DATABASE_MIGRATIONS_PENDING', message: 'Database setup is incomplete. Apply the latest migrations before signing in.', details: { missing } },
         });
         return;
       }
@@ -193,7 +202,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean; st
           system: SYSTEM_NAME,
           institution: INSTITUTION_NAME,
           status: 'HEALTHY',
-          databaseSchema: requiredMigration,
+          databaseSchema: requiredMigrations.at(-1),
           timestamp: new Date().toISOString(),
         },
       });

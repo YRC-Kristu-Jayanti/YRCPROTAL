@@ -1,7 +1,7 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
-import { extractBearerOrCookieToken, requireAuth, requirePermission } from '../middleware/auth.js';
+import { extractBearerOrCookieToken, requireAnyPermission, requireAuth, requirePermission } from '../middleware/auth.js';
 import { recordAuditLog } from '../utils/audit.js';
 import { hashPassword, verifyAccessToken } from '../utils/crypto.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
@@ -18,8 +18,11 @@ function hasPermission(req: Request, permission: string): boolean {
 
 function assertCanReviewUsers(req: Request): void {
   const user = req.authUser!;
+  if (user.role === ROLES.DEPARTMENT_ADMIN) {
+    if (hasPermission(req, PERMISSIONS.USERS_DELETE_ASSIGNED)) return;
+    throw new AppError(403, 'FORBIDDEN', 'You are not authorised to manage user accounts.');
+  }
   if (hasPermission(req, PERMISSIONS.USERS_MANAGE)) return;
-  if (user.role === ROLES.DEPARTMENT_ADMIN && hasPermission(req, PERMISSIONS.DEPARTMENTS_MANAGE_ASSIGNED)) return;
   throw new AppError(403, 'FORBIDDEN', 'You are not authorised to manage user accounts.');
 }
 
@@ -88,7 +91,7 @@ function assertCanDeleteUsers(req: Request): void {
 
 function scopedUserPredicate(req: Request, userAlias: string, params: unknown[]): string | undefined {
   const user = req.authUser!;
-  if (hasPermission(req, PERMISSIONS.USERS_MANAGE)) return undefined;
+  if (user.role !== ROLES.DEPARTMENT_ADMIN && hasPermission(req, PERMISSIONS.USERS_MANAGE)) return undefined;
   assertCanReviewUsers(req);
   params.push(user.departmentIds);
   const index = params.length;
@@ -114,6 +117,7 @@ function scopedUserPredicate(req: Request, userAlias: string, params: unknown[])
 
 usersRouter.get(
   '/',
+  requireAnyPermission([PERMISSIONS.USERS_MANAGE, PERMISSIONS.USERS_DELETE_ASSIGNED]),
   asyncHandler(async (req, res) => {
     assertCanReviewUsers(req);
     const search = (req.query.search as string | undefined)?.trim() ?? '';
@@ -192,6 +196,14 @@ usersRouter.post(
 
       if (input.roleCode !== 'SUPER_ADMIN' && !input.departmentId) {
         throw new AppError(400, 'DEPARTMENT_REQUIRED', 'Department assignment is required for department roles.');
+      }
+
+      if (input.departmentId) {
+        const department = await tx.query<{ id: string }>(
+          `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+          [input.departmentId],
+        );
+        if (!department.rows[0]) throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Select an active department for this account.');
       }
 
       const passwordHash = await hashPassword(input.password);
@@ -287,6 +299,13 @@ usersRouter.patch(
       }
 
       if (input.departmentId !== undefined) {
+        if (input.departmentId) {
+          const department = await tx.query<{ id: string }>(
+            `SELECT id FROM departments WHERE id = $1 AND status = 'ACTIVE' FOR SHARE`,
+            [input.departmentId],
+          );
+          if (!department.rows[0]) throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Select an active department for this account.');
+        }
         await tx.query(
           `UPDATE department_assignments SET is_active = FALSE, revoked_at = NOW() WHERE user_id = $1 AND is_active = TRUE`,
           [userId],

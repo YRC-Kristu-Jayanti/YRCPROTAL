@@ -267,6 +267,19 @@ eventsRouter.post(
     }
 
     const eventId = await req.db.withTransaction(async (tx) => {
+      const departmentIds = Array.from(new Set([
+        ...(input.departmentId ? [input.departmentId] : []),
+        ...input.participatingDepartmentIds,
+      ]));
+      if (departmentIds.length > 0) {
+        const activeDepartments = await tx.query<{ id: string }>(
+          `SELECT id FROM departments WHERE id = ANY($1::uuid[]) AND status = 'ACTIVE' FOR SHARE`,
+          [departmentIds],
+        );
+        if (activeDepartments.rows.length !== departmentIds.length) {
+          throw new AppError(400, 'DEPARTMENT_INACTIVE', 'Events can target active departments only.');
+        }
+      }
       const evRes = await tx.query<{ id: string }>(
         `INSERT INTO events (
            title, description, category_id, department_id, event_date, end_date,
@@ -390,7 +403,7 @@ eventsRouter.get(
         [eventId],
       ),
       req.db.query(
-        `SELECT d.id, d.code, d.name FROM event_departments ed JOIN departments d ON d.id = ed.department_id WHERE ed.event_id = $1`,
+        `SELECT d.id, d.code, d.name FROM event_departments ed JOIN departments d ON d.id = ed.department_id WHERE ed.event_id = $1 AND d.status = 'ACTIVE'`,
         [eventId],
       ),
       req.db.query(

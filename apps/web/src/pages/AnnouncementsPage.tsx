@@ -43,7 +43,7 @@ export function AnnouncementsPage() {
     load();
     if (canPublish) {
       api.get<any[]>('/departments').then((depts) => {
-        const scoped = depts.filter((d) => d.total_volunteers !== undefined);
+        const scoped = depts.filter((d) => d.status === 'ACTIVE' && d.total_volunteers !== undefined);
         setDepartments(scoped);
         setForm((current) => ({
           ...current,
