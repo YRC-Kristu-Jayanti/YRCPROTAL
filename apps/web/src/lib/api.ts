@@ -1,8 +1,30 @@
+import type { MaintenancePublicStatus } from '@yrc/shared';
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api/v1';
 
 let inMemoryToken: string | null = null;
 let pendingRequests = 0;
 const loadingListeners = new Set<(loading: boolean) => void>();
+const maintenanceListeners = new Set<(status: MaintenancePublicStatus) => void>();
+
+export function subscribeToMaintenanceBlocked(
+  listener: (status: MaintenancePublicStatus) => void,
+): () => void {
+  maintenanceListeners.add(listener);
+  return () => {
+    maintenanceListeners.delete(listener);
+  };
+}
+
+function notifyMaintenanceBlocked(status: MaintenancePublicStatus) {
+  maintenanceListeners.forEach((listener) => {
+    try {
+      listener(status);
+    } catch (err) {
+      console.error('Maintenance listener failed:', err);
+    }
+  });
+}
 
 function updatePendingRequests(delta: number) {
   pendingRequests = Math.max(0, pendingRequests + delta);
@@ -109,6 +131,12 @@ export async function apiRequest<T = unknown>(
     }
 
     const json = await res.json().catch(() => null);
+    if (res.status === 503 && json?.error?.code === 'MAINTENANCE_MODE_ACTIVE') {
+      const m = json?.error?.details?.maintenance as MaintenancePublicStatus | undefined;
+      if (m) {
+        notifyMaintenanceBlocked(m);
+      }
+    }
     if (!res.ok || !json?.success) {
       throw new ApiError(
         res.status,
@@ -134,6 +162,11 @@ export const api = {
     apiRequest<T>(path, {
       method: 'POST',
       body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
+    }),
+  put: <T = unknown>(path: string, body?: unknown) =>
+    apiRequest<T>(path, {
+      method: 'PUT',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     }),
   patch: <T = unknown>(path: string, body?: unknown) =>
     apiRequest<T>(path, {

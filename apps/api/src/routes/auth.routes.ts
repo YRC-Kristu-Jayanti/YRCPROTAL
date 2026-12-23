@@ -1,11 +1,16 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import {
+  ROLES,
   loginSchema,
   selfRegisterVolunteerSchema,
 } from '@yrc/shared';
 import { env } from '../config/env.js';
 import { loadAuthenticatedUser, requireAuth } from '../middleware/auth.js';
+import {
+  createMaintenanceBlockedError,
+  getPublicMaintenanceStatus,
+} from '../services/maintenance.service.js';
 import { recordAuditLog } from '../utils/audit.js';
 import { lockRegistrationDetails, normalizeMobileNumber } from '../utils/registration-lock.js';
 import {
@@ -91,9 +96,15 @@ authRouter.post(
       );
     }
 
-    await req.db.query(`UPDATE users SET last_login_at = NOW() WHERE id = $1`, [row.id]);
     const user = await loadAuthenticatedUser(req.db, row.id);
     if (!user) throw new AppError(401, 'UNAUTHORIZED', 'User profile unavailable.');
+
+    const maintenance = await getPublicMaintenanceStatus(req.db);
+    if (maintenance.isEnabled && user.role !== ROLES.SUPER_ADMIN) {
+      throw createMaintenanceBlockedError(maintenance);
+    }
+
+    await req.db.query(`UPDATE users SET last_login_at = NOW() WHERE id = $1`, [row.id]);
 
     const accessToken = signAccessToken(row.id, row.token_version);
     const refreshToken = signRefreshToken(row.id, row.token_version);
@@ -273,6 +284,11 @@ authRouter.post(
     const user = await loadAuthenticatedUser(req.db, decoded.sub);
     if (!user || user.status !== 'ACTIVE' || user.tokenVersion !== decoded.tv) {
       throw new AppError(401, 'SESSION_REVOKED', 'Session invalidated.');
+    }
+
+    const maintenance = await getPublicMaintenanceStatus(req.db);
+    if (maintenance.isEnabled && user.role !== ROLES.SUPER_ADMIN) {
+      throw createMaintenanceBlockedError(maintenance);
     }
 
     const accessToken = signAccessToken(user.id, user.tokenVersion);

@@ -157,7 +157,7 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     await expect(runWorkflowReleaseMigrations(db)).rejects.toThrow(/Unexpected migration 022/);
   });
 
-  it('1b. Health check blocks deployment while durable file metadata migration is missing', async () => {
+  it('1b. Health check blocks deployment while durable file metadata or maintenance migration is missing', async () => {
     await db.query(`DELETE FROM schema_migrations WHERE filename = '020_durable_file_storage.sql'`);
     try {
       const response = await client.get('/api/v1/health');

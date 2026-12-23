@@ -17,12 +17,14 @@ import { departmentsRouter } from './routes/departments.routes.js';
 import { diagnosticsRouter } from './routes/diagnostics.routes.js';
 import { eligibilityRouter } from './routes/eligibility.routes.js';
 import { eventsRouter } from './routes/events.routes.js';
+import { maintenanceRouter } from './routes/maintenance.routes.js';
 import { reportsRouter } from './routes/reports.routes.js';
 import { passwordResetsRouter } from './routes/password-resets.routes.js';
 import { settingsRouter } from './routes/settings.routes.js';
 import { filesRouter } from './routes/files.routes.js';
 import { usersRouter } from './routes/users.routes.js';
 import { volunteersRouter } from './routes/volunteers.routes.js';
+import { enforceMaintenanceMode, trackInFlightOperation } from './middleware/maintenance.js';
 import { AppError, errorMiddleware } from './utils/errors.js';
 import { createStorageService, type StorageService } from './services/storage.service.js';
 
@@ -179,6 +181,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean; st
         '020_durable_file_storage.sql',
         '021_scoped_account_deletion_permission.sql',
         '022_humanities_department_restructure.sql',
+        '023_maintenance_mode.sql',
         '023_account_deletion_and_department_corrections.sql',
         '024_persistent_account_deletion_jobs.sql',
         '025_detach_legacy_institutional_references.sql',
@@ -218,6 +221,8 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean; st
     }
   });
 
+  app.use('/api/v1', enforceMaintenanceMode, trackInFlightOperation);
+  app.use('/api/v1/maintenance', maintenanceRouter);
   app.use('/api/v1/auth', authRouter);
   app.use('/api/v1/users', usersRouter);
   app.use('/api/v1/password-resets', passwordResetsRouter);
