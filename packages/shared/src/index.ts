@@ -147,6 +147,76 @@ export const createAnnouncementSchema = z.object({
   eventIds: z.array(z.string().uuid()).optional().default([]),
 });
 
+export const MAINTENANCE_DEFAULTS = {
+  headline: 'Humanity Never Stops. Neither Do We.',
+  description:
+    "We're working behind the scenes to make your YRC experience even better. New improvements are taking shape, and we'll be back shortly.",
+  footer: 'KRISTU JAYANTI UNIVERSITY · YOUTH RED CROSS',
+} as const;
+
+export const updateMaintenanceConfigSchema = z.object({
+  headline: z.string().trim().min(3, 'Headline must be at least 3 characters').max(200),
+  description: z.string().trim().min(10, 'Description must be at least 10 characters').max(2000),
+  footer: z.string().trim().min(2, 'Footer must be at least 2 characters').max(160),
+  maintenanceReason: z
+    .string()
+    .trim()
+    .max(500)
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  expectedReturnAt: z
+    .union([z.string().datetime({ offset: true }), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+});
+
+export const toggleMaintenanceSchema = z.object({
+  confirm: z.literal(true, {
+    message: 'Explicit confirmation is required to change maintenance mode state.',
+  }),
+  headline: z.string().trim().min(3).max(200).optional(),
+  description: z.string().trim().min(10).max(2000).optional(),
+  footer: z.string().trim().min(2).max(160).optional(),
+  maintenanceReason: z
+    .string()
+    .trim()
+    .max(500)
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  expectedReturnAt: z
+    .union([z.string().datetime({ offset: true }), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+});
+
+export interface MaintenancePublicStatus {
+  isEnabled: boolean;
+  headline: string;
+  description: string;
+  footer: string;
+  expectedReturnAt: string | null;
+}
+
+export interface MaintenanceAdminConfig extends MaintenancePublicStatus {
+  maintenanceReason: string | null;
+  enabledBy: { id: string; fullName: string; email: string } | null;
+  enabledAt: string | null;
+  disabledBy: { id: string; fullName: string; email: string } | null;
+  disabledAt: string | null;
+  updatedBy: { id: string; fullName: string; email: string } | null;
+  updatedAt: string;
+  recentAuditLogs: Array<{
+    id: string;
+    action: string;
+    actorName: string | null;
+    actorEmail: string | null;
+    metadata: Record<string, unknown>;
+    createdAt: string;
+  }>;
+}
+
 export interface AuthenticatedUser {
   id: string;
   email: string;

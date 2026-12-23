@@ -1,6 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import type { AuthenticatedUser } from '@yrc/shared';
-import { ApiError, api, setAccessToken } from '../lib/api';
+import {
+  MAINTENANCE_DEFAULTS,
+  ROLES,
+  type AuthenticatedUser,
+  type MaintenancePublicStatus,
+} from '@yrc/shared';
+import {
+  ApiError,
+  api,
+  setAccessToken,
+  subscribeToMaintenanceBlocked,
+} from '../lib/api';
 
 interface VolunteerProfileSummary {
   id: string;
@@ -30,6 +40,9 @@ interface AuthContextValue {
   user: AuthenticatedUser | null;
   volunteerProfile: VolunteerProfileSummary | null;
   loading: boolean;
+  maintenanceStatus: MaintenancePublicStatus | null;
+  maintenanceChecking: boolean;
+  refreshMaintenanceStatus: () => Promise<MaintenancePublicStatus | null>;
   login: (email: string, password: string) => Promise<void>;
   register: (payload: Record<string, unknown> & { confirmPassword: string; termsAccepted: boolean }) => Promise<void>;
   logout: () => Promise<void>;
@@ -43,6 +56,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthenticatedUser | null>(null);
   const [volunteerProfile, setVolunteerProfile] = useState<VolunteerProfileSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [maintenanceStatus, setMaintenanceStatus] = useState<MaintenancePublicStatus | null>(null);
+  const [maintenanceChecking, setMaintenanceChecking] = useState(false);
+
+  const refreshMaintenanceStatus = useCallback(async () => {
+    setMaintenanceChecking(true);
+    try {
+      const status = await api.get<MaintenancePublicStatus>('/maintenance/status');
+      setMaintenanceStatus(status);
+      return status;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'MAINTENANCE_STATE_UNAVAILABLE') {
+        const failSafeStatus: MaintenancePublicStatus = {
+          isEnabled: true,
+          headline: MAINTENANCE_DEFAULTS.headline,
+          description:
+            'System maintenance verification is temporarily unavailable. Access is restricted safely while our team checks platform status.',
+          footer: MAINTENANCE_DEFAULTS.footer,
+          expectedReturnAt: null,
+        };
+        setMaintenanceStatus(failSafeStatus);
+        return failSafeStatus;
+      }
+      return null;
+    } finally {
+      setMaintenanceChecking(false);
+    }
+  }, []);
 
   const refreshUser = useCallback(async () => {
     try {
@@ -57,6 +97,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(null);
         setVolunteerProfile(null);
         setAccessToken(null);
+      } else if (err instanceof ApiError && err.code === 'MAINTENANCE_MODE_ACTIVE') {
+        setUser(null);
+        setVolunteerProfile(null);
+        setAccessToken(null);
+        return;
       }
       if (err instanceof ApiError) throw err;
       throw new Error('Sign-in reached the server, but the account session could not be loaded. Check the API and database setup, then try again.');
@@ -66,10 +111,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    refreshUser().catch(() => {
-      // A missing session during initial app startup is expected; login surfaces failures explicitly.
+    const unsubscribe = subscribeToMaintenanceBlocked((blockedStatus) => {
+      setMaintenanceStatus(blockedStatus);
+      setUser((prev) => (prev?.role === ROLES.SUPER_ADMIN ? prev : null));
+      setVolunteerProfile((prev) => (user?.role === ROLES.SUPER_ADMIN ? prev : null));
     });
-  }, [refreshUser]);
+    return unsubscribe;
+  }, [user?.role]);
+
+  useEffect(() => {
+    void refreshMaintenanceStatus();
+    refreshUser().catch(() => {
+      // Missing session during initial startup is expected
+    });
+  }, [refreshMaintenanceStatus, refreshUser]);
 
   const login = async (email: string, password: string) => {
     const data = await api.post<{ accessToken: string; user: AuthenticatedUser }>('/auth/login', {
@@ -119,7 +174,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, volunteerProfile, loading, login, register, logout, refreshUser, hasPermission }}
+      value={{
+        user,
+        volunteerProfile,
+        loading,
+        maintenanceStatus,
+        maintenanceChecking,
+        refreshMaintenanceStatus,
+        login,
+        register,
+        logout,
+        refreshUser,
+        hasPermission,
+      }}
     >
       {children}
     </AuthContext.Provider>

@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Database, Lock, ShieldAlert } from 'lucide-react';
-import { PERMISSIONS } from '@yrc/shared';
+import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { useAuth } from '../context/AuthContext';
 import { api, apiRequest } from '../lib/api';
 import { GlassCard, PageHeader, StatusBadge, btnPrimaryCls, btnSecondaryCls } from '../components/ui/GlassUI';
+import { MaintenanceSettingsSection } from '../components/maintenance/MaintenanceSettingsSection';
 
 export function SettingsPage() {
-  const { hasPermission } = useAuth();
+  const { user, hasPermission, refreshMaintenanceStatus } = useAuth();
   const [settings, setSettings] = useState<any[]>([]);
   const [logs, setLogs] = useState<{ systemLogs: any[]; attendanceLogs: any[] }>({
     systemLogs: [],
@@ -14,6 +15,7 @@ export function SettingsPage() {
   });
 
   const canManageSettings = hasPermission(PERMISSIONS.SETTINGS_MANAGE);
+  const isSuperAdmin = user?.role === ROLES.SUPER_ADMIN;
 
   const load = () => {
     if (canManageSettings) {
@@ -57,6 +59,10 @@ export function SettingsPage() {
           )
         }
       />
+
+      {isSuperAdmin && (
+        <MaintenanceSettingsSection onStatusChanged={() => { void refreshMaintenanceStatus(); }} />
+      )}
 
       {canManageSettings && (
         <GlassCard className="space-y-4">

@@ -139,17 +139,17 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
     expect(res.status).toBe(200);
     expect(res.body.data.institution).toBe('Kristu Jayanti University (KJU), Bengaluru');
     expect(res.body.data.system).toBe('YRC SYS 2.0');
-    expect(res.body.data.databaseSchema).toBe('022_humanities_department_restructure.sql');
+    expect(res.body.data.databaseSchema).toBe('023_maintenance_mode.sql');
   });
 
   it('1b. Health check blocks deployment while the coordinator contact migration is missing', async () => {
-    await db.query(`DELETE FROM schema_migrations WHERE filename = '022_humanities_department_restructure.sql'`);
+    await db.query(`DELETE FROM schema_migrations WHERE filename = '023_maintenance_mode.sql'`);
     try {
       const response = await client.get('/api/v1/health');
       expect(response.status).toBe(503);
       expect(response.body.error.code).toBe('DATABASE_MIGRATIONS_PENDING');
     } finally {
-      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('022_humanities_department_restructure.sql') ON CONFLICT DO NOTHING`);
+      await db.query(`INSERT INTO schema_migrations (filename) VALUES ('023_maintenance_mode.sql') ON CONFLICT DO NOTHING`);
     }
   });
 
