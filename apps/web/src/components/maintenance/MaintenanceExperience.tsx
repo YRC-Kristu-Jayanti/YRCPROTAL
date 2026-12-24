@@ -1,8 +1,9 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { motion, useReducedMotion } from 'framer-motion';
-import { ArrowUpRight, Clock3, HeartHandshake, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { ArrowUpRight, Clock3, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { MAINTENANCE_DEFAULTS } from '@yrc/shared';
+import { CinematicAccents } from '../ui/CinematicAccents';
 
 export interface MaintenanceExperienceProps {
   headline?: string;
@@ -65,7 +66,7 @@ export function MaintenanceExperience({
       `}</style>}
       <header className="relative z-10 mx-auto flex max-w-[1500px] items-center justify-between gap-4 px-5 py-5 sm:px-10 lg:px-16">
         <a href="/" aria-label="YRC home" className="flex items-center gap-3">
-          <span className="grid h-10 w-10 place-items-center rounded-full border border-rose-300/25 bg-[#C8102E]/15 text-rose-200"><HeartHandshake size={20} /></span>
+          <img src="/branding/YRC.jpg" alt="Youth Red Cross" className="h-10 w-10 rounded-md object-cover" />
           <span><span className="block font-display text-sm font-bold tracking-wide">YRC <span className="text-rose-400">SYS 2.0</span></span><span className="block text-[9px] uppercase tracking-[.28em] text-zinc-500">Kristu Jayanti University</span></span>
         </a>
         <div className="flex items-center gap-2">
@@ -79,10 +80,10 @@ export function MaintenanceExperience({
       <main>
         <section className="maintenance-hero relative isolate flex min-h-[660px] items-end overflow-hidden sm:min-h-[720px] lg:min-h-[calc(100svh-80px)]">
           <img src="/branding/building.jpg" alt="Kristu Jayanti University campus building" fetchPriority="high" className="absolute inset-0 -z-20 h-full w-full object-cover object-[center_58%]" />
-          <div className="absolute inset-0 -z-10 bg-[linear-gradient(90deg,rgba(8,8,8,.94)_0%,rgba(8,8,8,.8)_42%,rgba(8,8,8,.2)_100%),linear-gradient(0deg,#080808_0%,transparent_48%,rgba(8,8,8,.26)_100%)]" />
+          <div className="absolute inset-0 -z-10 bg-[linear-gradient(90deg,rgba(8,8,8,.72)_0%,rgba(8,8,8,.54)_42%,rgba(8,8,8,.22)_100%),linear-gradient(0deg,#080808_0%,transparent_48%,rgba(8,8,8,.26)_100%)]" />
           <div className="absolute inset-y-0 left-0 -z-10 w-[42%] bg-[#C8102E]/20 blur-[100px]" />
-          <div aria-hidden="true" className="pointer-events-none absolute -right-24 top-20 -z-10 h-40 w-80 rotate-[-28deg] border-y border-rose-500/35 bg-rose-600/[.06] sm:top-28" />
-          <motion.div {...enter} className="maintenance-hero-content mx-auto grid w-full max-w-[1500px] gap-12 px-5 pb-16 pt-16 sm:px-10 sm:pb-24 lg:grid-cols-12 lg:items-end lg:px-16 lg:pb-28">
+          <CinematicAccents className="z-10" />
+          <motion.div {...enter} className="maintenance-hero-content relative z-20 mx-auto grid w-full max-w-[1500px] gap-12 px-5 pb-16 pt-16 sm:px-10 sm:pb-24 lg:grid-cols-12 lg:items-end lg:px-16 lg:pb-28">
             <div className="maintenance-headline-column lg:col-span-8">
               <div className="mb-7 flex items-center gap-3 text-[10px] font-semibold uppercase tracking-[.3em] text-rose-200 sm:text-xs"><span className="h-px w-10 bg-rose-400" />A short pause. A stronger service.</div>
               <h1 className="max-w-5xl font-display text-[clamp(3.1rem,8.6vw,8.25rem)] font-extrabold leading-[.9] tracking-[-.055em]">{usesOfficialHeadline ? <>Humanity Never Stops.<br /><span className="text-[#E31837]">Neither Do We.</span></> : headline}</h1>

@@ -5,6 +5,7 @@ import { ArrowRight, Eye, EyeOff, Lock, Mail, ShieldAlert, ShieldCheck } from 'l
 import { useAuth } from '../context/AuthContext';
 import { ApiError } from '../lib/api';
 import { YrcLogo, btnPrimaryCls, inputCls } from '../components/ui/GlassUI';
+import { CinematicAccents } from '../components/ui/CinematicAccents';
 
 export function LoginPage() {
   const { login, maintenanceStatus } = useAuth();
@@ -25,12 +26,12 @@ export function LoginPage() {
   };
 
   return <main className="relative min-h-[100svh] overflow-hidden bg-[#08090c] text-white">
-    <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.76)_0%,rgba(7,8,11,.62)_44%,rgba(7,8,11,.54)_100%),url('/branding/building.jpg')] bg-cover bg-[center_58%]" />
-    <div aria-hidden="true" className="pointer-events-none absolute -left-32 top-0 h-full w-1/2 -skew-x-12 border-r border-rose-500/20 bg-rose-700/[.07]" />
+    <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.58)_0%,rgba(7,8,11,.46)_44%,rgba(7,8,11,.56)_100%),url('/branding/building.jpg')] bg-cover bg-[center_58%]" />
+    <CinematicAccents className="z-[1]" />
     <nav aria-label="YRC values" className="absolute right-8 top-7 z-10 hidden items-center gap-4 text-[10px] font-medium uppercase tracking-[.25em] text-white sm:flex lg:right-16"><span>Serve</span><span className="text-[#E31837]">·</span><span>Support</span><span className="text-[#E31837]">·</span><span>Empower</span></nav>
-    <div className="relative mx-auto grid min-h-[100svh] max-w-[1500px] items-center gap-10 px-5 py-8 sm:px-10 lg:grid-cols-2 lg:gap-16 lg:px-16">
+    <div className="relative z-10 mx-auto grid min-h-[100svh] max-w-[1500px] items-center gap-10 px-5 py-8 sm:px-10 lg:grid-cols-2 lg:gap-16 lg:px-16">
       <section className="max-w-xl">
-        <div className="flex items-center gap-4"><YrcLogo size={62} /><div className="border-l border-white/20 pl-4"><p className="text-xs font-semibold uppercase tracking-[.25em] text-rose-300">YRC SYS 2.0</p><p className="mt-1 font-display text-sm font-medium text-zinc-300">Kristu Jayanti University</p></div></div>
+        <div className="flex items-center gap-4"><YrcLogo size={78} /><div className="border-l border-white/20 pl-4"><p className="text-sm font-bold uppercase tracking-[.2em] text-white sm:text-base">YRC SYS 2.0</p><p className="mt-1 font-display text-sm font-medium text-zinc-200">Kristu Jayanti University</p></div></div>
         <h1 className="mt-10 max-w-2xl font-display text-5xl font-extrabold leading-[.98] tracking-tight sm:text-6xl lg:text-7xl">Youth Red Cross</h1>
         <span aria-hidden="true" className="mt-5 block h-1 w-48 -rotate-2 rounded-full bg-[#E31837] sm:w-64" />
         <p className="mt-7 max-w-md text-lg font-medium leading-7 text-zinc-100 sm:text-xl">Kristu Jayanti University</p>
@@ -50,6 +51,6 @@ export function LoginPage() {
         <p className="mt-6 border-t border-white/10 pt-5 text-center text-xs text-zinc-400">New to YRC? <Link to="/register" className="font-semibold text-[#FB7185] hover:underline">Register Here</Link></p>
       </motion.section>
     </div>
-    <footer className="pointer-events-none absolute inset-x-6 bottom-5 hidden items-center justify-between text-[9px] uppercase tracking-[.22em] text-white/65 sm:flex lg:inset-x-16"><span>Youth Red Cross <span className="px-2 text-[#E31837]">·</span> Kristu Jayanti University</span><span className="italic normal-case tracking-[.18em]">Together for a Better Tomorrow</span></footer>
+    <footer className="pointer-events-none absolute inset-x-6 bottom-5 z-10 hidden items-center justify-between text-[9px] uppercase tracking-[.22em] text-white/65 sm:flex lg:inset-x-16"><span>Youth Red Cross <span className="px-2 text-[#E31837]">·</span> Kristu Jayanti University</span><span className="italic normal-case tracking-[.18em]">Together for a Better Tomorrow</span></footer>
   </main>;
 }
