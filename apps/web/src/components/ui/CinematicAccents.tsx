@@ -1,20 +1,26 @@
 import React from 'react';
 
-/** Decorative crimson geometry used by the public YRC identity surfaces. */
+/** Crimson diagonal geometry shared by the YRC public identity surfaces. */
 export function CinematicAccents({ className = '' }: { className?: string }) {
   return (
     <svg
       aria-hidden="true"
       focusable="false"
-      viewBox="0 0 1440 900"
+      viewBox="0 0 1536 1024"
       preserveAspectRatio="none"
       className={`pointer-events-none absolute inset-0 h-full w-full ${className}`}
     >
-      <path d="M0 0h230L0 150z" fill="#C8102E" fillOpacity=".2" />
-      <path d="M0 70 126 0M0 148 244 0" fill="none" stroke="#E31837" strokeOpacity=".46" strokeWidth="2" />
-      <path d="M0 812 150 900M0 900 870 900 1015 829" fill="none" stroke="#E31837" strokeOpacity=".5" strokeWidth="2" />
-      <path d="M1440 716 1344 783 1440 850z" fill="#C8102E" fillOpacity=".2" />
-      <path d="M1440 692 1358 750 1440 808" fill="none" stroke="#E31837" strokeOpacity=".48" strokeWidth="2" />
+      <path d="M0 0h235L0 151z" fill="#24050a" fillOpacity=".62" />
+      <path d="M0 0h104L0 65z" fill="#9c0822" fillOpacity=".3" />
+      <path d="M0 72 180 167 0 270z" fill="#75091d" fillOpacity=".32" />
+      <path d="M0 157 152 236M0 268 226 133M0 61 103 0" fill="none" stroke="#e31837" strokeOpacity=".55" strokeWidth="2" />
+
+      <path d="M0 919 166 1024H0z" fill="#650716" fillOpacity=".36" />
+      <path d="M0 938 148 1024M0 1024 866 1024 1017 912" fill="none" stroke="#e31837" strokeOpacity=".62" strokeWidth="2" />
+      <path d="M0 1024 0 995 246 1024z" fill="#8a0b20" fillOpacity=".18" />
+
+      <path d="M1536 765 1418 842 1536 916z" fill="#85091f" fillOpacity=".25" />
+      <path d="M1536 740 1401 831 1536 916" fill="none" stroke="#e31837" strokeOpacity=".58" strokeWidth="2" />
     </svg>
   );
 }
