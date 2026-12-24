@@ -8,7 +8,18 @@ import { MaintenanceSettingsSection } from '../components/maintenance/Maintenanc
 import { api } from '../lib/api';
 
 beforeAll(() => {
-  if (!window.matchMedia) window.matchMedia = ((query: string): MediaQueryList => ({ matches: query.includes('reduced-motion'), media: query, onchange: null, addListener: () => {}, removeListener: () => {}, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false }) as unknown as MediaQueryList;
+  if (!window.matchMedia) {
+    window.matchMedia = (query: string) => ({
+      matches: query.includes('reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }) as unknown as MediaQueryList;
+  }
   if (!HTMLDialogElement.prototype.showModal) HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
   if (!HTMLDialogElement.prototype.close) HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
 });
