@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, CalendarDays, CheckCircle2, FileUp, MapPin, QrCode } from 'lucide-react';
+import { ArrowLeft, CalendarDays, CheckCircle2, Download, FileUp, MapPin, QrCode } from 'lucide-react';
 import { PERMISSIONS, ROLES } from '@yrc/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, api } from '../lib/api';
@@ -63,6 +63,21 @@ export function EventDetailsPage() {
       load();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Upload failed.');
+    }
+  };
+
+  const handleDocDownload = async (doc: { id: string; original_name: string }) => {
+    setError(null);
+    try {
+      const blob = await api.download(`/files/${doc.id}`);
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = doc.original_name;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'File download failed.');
     }
   };
 
@@ -170,8 +185,11 @@ export function EventDetailsPage() {
             <div className="space-y-1.5 text-xs">
               <p className="text-zinc-400 font-semibold">Attached Files</p>
               {documentation.map((doc: any) => (
-                <div key={doc.id} className="p-2 rounded-lg bg-white/[0.03] text-zinc-300 truncate">
-                  {doc.original_name} ({Math.round(doc.size_bytes / 1024)} KB)
+                <div key={doc.id} className="flex items-center justify-between gap-3 p-2 rounded-lg bg-white/[0.03] text-zinc-300">
+                  <span className="min-w-0 truncate">{doc.original_name} ({Math.round(doc.size_bytes / 1024)} KB)</span>
+                  <button type="button" onClick={() => void handleDocDownload(doc)} className="inline-flex shrink-0 items-center gap-1 text-crimson-300 hover:text-white" aria-label={`Download ${doc.original_name}`}>
+                    <Download className="w-3.5 h-3.5" /> Download
+                  </button>
                 </div>
               ))}
             </div>

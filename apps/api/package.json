@@ -9,10 +9,13 @@
     "start": "node dist/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "db:migrate": "tsx src/db/migrate.ts",
+    "db:migrate:019-account-deletion": "tsx src/db/migrate-account-deletion.ts",
+    "db:migrate:workflow-release": "tsx src/db/migrate-workflow-release.ts",
     "db:seed": "tsx src/db/seed.ts",
     "test": "vitest run"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1194.0",
     "@yrc/shared": "*",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

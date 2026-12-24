@@ -111,22 +111,40 @@ departmentsRouter.patch(
     if (updates.length === 0) throw new AppError(400, 'NO_CHANGES', 'No fields supplied.');
 
     params.push(id);
-    const updated = await req.db.query(
-      `UPDATE departments SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${params.length} RETURNING *`,
-      params,
-    );
-    if (!updated.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Department not found.');
-
-    await recordAuditLog(req.db, {
-      actorUserId: req.authUser!.id,
-      action: 'DEPARTMENT_UPDATED',
-      entityType: 'department',
-      entityId: id,
-      metadata: input,
-      req,
+    const updated = await req.db.withTransaction(async (tx) => {
+      const result = await tx.query(
+        `UPDATE departments SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${params.length} RETURNING *`,
+        params,
+      );
+      if (!result.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Department not found.');
+      if (input.status === 'INACTIVE') {
+        const cancelled = await tx.query<{ id: string; user_id: string | null }>(
+          `UPDATE department_correction_requests r
+           SET status = 'REJECTED', decided_at = NOW(), decision_message = 'The receiving department was deactivated.'
+           FROM volunteers v
+           WHERE r.volunteer_id = v.id AND r.status = 'PENDING' AND r.requested_department_id = $1
+           RETURNING r.id, v.user_id`, [id],
+        );
+        for (const request of cancelled.rows) {
+          if (request.user_id) await tx.query(
+            `INSERT INTO notifications (user_id, title, message, type)
+             VALUES ($1, 'Department correction closed', 'The receiving department was deactivated. You may submit a new request to an active department.', 'INFO')`,
+            [request.user_id],
+          );
+        }
+      }
+      await recordAuditLog(tx, {
+        actorUserId: req.authUser!.id,
+        action: 'DEPARTMENT_UPDATED',
+        entityType: 'department',
+        entityId: id,
+        metadata: input,
+        req,
+      });
+      return result.rows[0];
     });
 
-    res.json({ success: true, data: updated.rows[0] });
+    res.json({ success: true, data: updated });
   }),
 );
 
@@ -150,10 +168,10 @@ departmentsRouter.get(
               u.id AS user_id, u.full_name, u.email, u.status AS user_status,
               r.code AS role_code, r.name AS role_name
        FROM department_assignments da
-       JOIN users u ON u.id = da.user_id
+       LEFT JOIN users u ON u.id = da.user_id
        JOIN roles r ON r.id = da.role_id
-       WHERE da.department_id = $1 AND da.is_active = TRUE
-       ORDER BY r.hierarchy_rank ASC, u.full_name ASC`,
+       WHERE da.department_id = $1 AND (da.is_active = TRUE OR da.user_id IS NULL)
+       ORDER BY r.hierarchy_rank ASC, u.full_name ASC NULLS LAST`,
       [deptId],
     );
 
@@ -164,7 +182,7 @@ departmentsRouter.get(
        FROM volunteers v
        LEFT JOIN academic_batches ab ON ab.id = v.batch_id
        LEFT JOIN semesters s ON s.id = v.current_semester_id
-       WHERE v.department_id = $1
+       WHERE v.department_id = $1 AND v.identity_redacted_at IS NULL
        ORDER BY v.full_name ASC`,
       [deptId],
     );
@@ -302,7 +320,7 @@ departmentsRouter.delete(
     const assignmentId = z.string().uuid().parse(req.params.assignmentId);
     assertDepartmentAccess(req.authUser!, deptId);
 
-    const existing = await req.db.query<{ role_code: string; user_id: string }>(
+    const existing = await req.db.query<{ role_code: string; user_id: string | null }>(
       `SELECT r.code AS role_code, da.user_id
        FROM department_assignments da JOIN roles r ON r.id = da.role_id
        WHERE da.id = $1 AND da.department_id = $2`,
@@ -319,6 +337,20 @@ departmentsRouter.delete(
         `UPDATE department_assignments SET is_active = FALSE, revoked_at = NOW() WHERE id = $1`,
         [assignmentId],
       );
+
+      // Account deletion detaches a revoked assignment. It remains an
+      // institutional row, but there is no account whose role can be changed.
+      if (!existing.rows[0].user_id) {
+        await recordAuditLog(tx, {
+          actorUserId: req.authUser!.id,
+          action: 'DEPARTMENT_ROLE_REVOKED',
+          entityType: 'department_assignment',
+          entityId: assignmentId,
+          metadata: { departmentId: deptId, roleCode: existing.rows[0].role_code, detachedAccount: true },
+          req,
+        });
+        return;
+      }
 
       const account = await tx.query<{ role_id: string; role_code: string; has_volunteer_profile: boolean }>(
         `SELECT u.role_id, r.code AS role_code,

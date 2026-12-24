@@ -21,10 +21,12 @@ import { maintenanceRouter } from './routes/maintenance.routes.js';
 import { reportsRouter } from './routes/reports.routes.js';
 import { passwordResetsRouter } from './routes/password-resets.routes.js';
 import { settingsRouter } from './routes/settings.routes.js';
+import { filesRouter } from './routes/files.routes.js';
 import { usersRouter } from './routes/users.routes.js';
 import { volunteersRouter } from './routes/volunteers.routes.js';
 import { enforceMaintenanceMode, trackInFlightOperation } from './middleware/maintenance.js';
 import { AppError, errorMiddleware } from './utils/errors.js';
+import { createStorageService, type StorageService } from './services/storage.service.js';
 
 export function resolveClientIp(req: express.Request): string {
   const valid = (value: string | undefined) => {
@@ -41,8 +43,9 @@ export function resolveClientIp(req: express.Request): string {
 
 const clientIpKey = (req: express.Request) => ipKeyGenerator(resolveClientIp(req));
 
-export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) {
+export function createApp(db: DbPool, options?: { disableRateLimit?: boolean; storageService?: StorageService }) {
   const app = express();
+  const storageService = options?.storageService ?? createStorageService();
   const normalizeOrigin = (value: string) => {
     try {
       return new URL(value).origin;
@@ -98,6 +101,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
   // Attach DB pool per request
   app.use((req, _res, next) => {
     req.db = db;
+    req.storageService = storageService;
     next();
   });
 
@@ -172,17 +176,26 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
   app.get('/api/v1/health', async (req, res, next) => {
     try {
       await req.db.query('SELECT 1');
-      // Keep this in sync with the latest schema required by the application.
-      // Migration 023 adds the platform-wide Maintenance Mode configuration table.
-      const requiredMigration = '023_maintenance_mode.sql';
-      const migration = await req.db.query<{ filename: string }>(
-        `SELECT filename FROM schema_migrations WHERE filename = $1 LIMIT 1`,
-        [requiredMigration],
+      const requiredMigrations = [
+        '019_preserve_history_on_account_deletion.sql',
+        '020_durable_file_storage.sql',
+        '021_scoped_account_deletion_permission.sql',
+        '022_humanities_department_restructure.sql',
+        '023_maintenance_mode.sql',
+        '023_account_deletion_and_department_corrections.sql',
+        '024_persistent_account_deletion_jobs.sql',
+        '025_detach_legacy_institutional_references.sql',
+      ];
+      const migrations = await req.db.query<{ filename: string }>(
+        `SELECT filename FROM schema_migrations WHERE filename = ANY($1::text[])`,
+        [requiredMigrations],
       );
-      if (!migration.rows[0]) {
+      const applied = new Set(migrations.rows.map((row) => row.filename));
+      const missing = requiredMigrations.filter((filename) => !applied.has(filename));
+      if (missing.length > 0) {
         res.status(503).json({
           success: false,
-          error: { code: 'DATABASE_MIGRATIONS_PENDING', message: 'Database setup is incomplete. Apply the latest migrations before signing in.' },
+          error: { code: 'DATABASE_MIGRATIONS_PENDING', message: 'Database setup is incomplete. Apply the latest migrations before signing in.', details: { missing } },
         });
         return;
       }
@@ -192,7 +205,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
           system: SYSTEM_NAME,
           institution: INSTITUTION_NAME,
           status: 'HEALTHY',
-          databaseSchema: requiredMigration,
+          databaseSchema: requiredMigrations.at(-1),
           timestamp: new Date().toISOString(),
         },
       });
@@ -218,6 +231,7 @@ export function createApp(db: DbPool, options?: { disableRateLimit?: boolean }) 
   app.use('/api/v1/volunteers', volunteersRouter);
   app.use('/api/v1/batches', batchesRouter);
   app.use('/api/v1/events', eventsRouter);
+  app.use('/api/v1/files', filesRouter);
   app.use('/api/v1/attendance', attendanceRouter);
   app.use('/api/v1/convenors', convenorsRouter);
   app.use('/api/v1/eligibility', eligibilityRouter);

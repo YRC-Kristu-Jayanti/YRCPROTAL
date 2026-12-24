@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { env } from '../config/env.js';
@@ -152,21 +150,9 @@ export const memoryUpload = multer({
   },
 });
 
-export function persistVerifiedUpload(
-  file: Express.Multer.File,
-  subfolder: string,
-): { storedName: string; storagePath: string } {
+export function verifyUploadedFile(file: Express.Multer.File): string {
   if (!verifyMagicBytes(file.buffer, file.mimetype)) {
     throw new AppError(400, 'INVALID_FILE_SIGNATURE', 'Uploaded file content does not match its declared type.');
   }
-
-  const ext = path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) || '.bin';
-  const storedName = `${crypto.randomUUID()}${ext}`;
-  const baseDir = process.env.NETLIFY ? '/tmp/yrc-uploads' : env.uploadDir;
-  const targetDir = path.join(baseDir, subfolder);
-  fs.mkdirSync(targetDir, { recursive: true });
-  const storagePath = path.join(targetDir, storedName);
-  fs.writeFileSync(storagePath, file.buffer);
-
-  return { storedName, storagePath };
+  return crypto.createHash('sha256').update(file.buffer).digest('hex');
 }

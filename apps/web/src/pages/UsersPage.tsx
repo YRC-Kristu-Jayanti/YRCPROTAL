@@ -60,9 +60,8 @@ export function UsersPage() {
   useEffect(() => {
     void load();
     api.get<any[]>('/departments').then((depts) => {
-      const activeDepartments = depts.filter((department) => department.status === 'ACTIVE');
-      setDepartments(activeDepartments);
-      setForm((f) => ({ ...f, departmentId: f.departmentId || activeDepartments[0]?.id || '' }));
+      setDepartments(depts);
+      setForm((f) => ({ ...f, departmentId: f.departmentId || depts[0]?.id || '' }));
     }).catch((err) => {
       setError(err instanceof ApiError ? err.message : 'Could not load departments for account creation.');
     });
@@ -285,7 +284,7 @@ export function UsersPage() {
           if (deleting || loadingDeleteImpact) return;
           setDeleteTarget(null);
           setDeleteConfirmation('');
-                  setDeleteImpact(null);
+          setDeleteImpact(null);
         }}
         title="Permanently Delete Account"
       >
@@ -294,7 +293,7 @@ export function UsersPage() {
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-100">
               <p className="font-semibold">This action cannot be undone.</p>
               <p className="mt-1 text-xs text-rose-100/80">
-                The login account and credentials will be permanently removed. Required institutional history and certificate files will be retained; linked personal identity will be redacted where retention requires it. No files are deleted. Type the account email below to confirm.
+                The login account, its volunteer profile and all exclusively owned records will be permanently removed. Shared institutional records, event documents and convenor contact cards remain. This action cannot be undone.
               </p>
             </div>
             {loadingDeleteImpact && <div role="status" className="rounded-lg border border-white/10 p-3 text-sm text-zinc-300">Loading account and retained-record review…</div>}
@@ -303,7 +302,7 @@ export function UsersPage() {
               <p className="font-semibold text-white">Account review</p>
               <p className="mt-1">{deleteImpact.account.fullName} · {deleteImpact.account.roleCode} · {deleteImpact.account.status}</p>
               <p className="mt-1">Department: {deleteImpact.account.departments.map((d: any) => d.departmentName).join(', ') || 'None'}</p>
-              <p className="mt-1">Volunteer profile: {deleteImpact.account.hasVolunteerProfile ? 'Retained and anonymised' : 'Not associated'}</p>
+              <p className="mt-1">Volunteer profile: {deleteImpact.account.hasVolunteerProfile ? 'Will be permanently deleted with its exclusively owned records' : 'Not associated'}</p>
               <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
                 {Object.entries({
                   Applications: deleteImpact.counts.applications,
@@ -313,7 +312,6 @@ export function UsersPage() {
                   'Event participation': deleteImpact.counts.eventParticipation,
                   Activities: deleteImpact.counts.activities,
                   Eligibility: deleteImpact.counts.eligibility,
-                  Certificates: deleteImpact.counts.certificates,
                   'Department assignments': deleteImpact.counts.departmentAssignments,
                   'Event coordinator assignments': deleteImpact.counts.eventCoordinatorAssignments,
                   'Uploaded file references': deleteImpact.counts.uploadedFiles,
@@ -324,7 +322,6 @@ export function UsersPage() {
               </div>
             </div>}
             {deleteError && <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/15 p-3 text-sm text-rose-100">{deleteError}</div>}
-
             <label className="block text-xs font-medium text-zinc-300">
               Type <span className="font-mono text-white">{deleteTarget.email}</span> to confirm
               <input

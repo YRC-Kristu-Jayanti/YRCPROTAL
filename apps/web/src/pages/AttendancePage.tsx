@@ -156,7 +156,7 @@ export function AttendancePage() {
                     <td className="px-4 py-3">
                       <StatusBadge status={r.status} />
                     </td>
-                    <td className="px-4 py-3 text-zinc-400">{r.marked_by_name}</td>
+                    <td className="px-4 py-3 text-zinc-400">{r.marked_by_name ?? 'Deleted account'}</td>
                     {canCorrect && (
                       <td className="px-4 py-3 text-right">
                         <button

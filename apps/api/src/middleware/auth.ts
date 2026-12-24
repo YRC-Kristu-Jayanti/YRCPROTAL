@@ -3,11 +3,13 @@ import { ROLES, type AuthenticatedUser, type PermissionCode } from '@yrc/shared'
 import type { DbPool } from '../db/client.js';
 import { verifyAccessToken } from '../utils/crypto.js';
 import { AppError } from '../utils/errors.js';
+import type { StorageService } from '../services/storage.service.js';
 
 declare global {
   namespace Express {
     interface Request {
       db: DbPool;
+      storageService: StorageService;
       authUser?: AuthenticatedUser;
     }
   }

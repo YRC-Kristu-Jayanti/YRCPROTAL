@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import path from 'node:path';
 import { z } from 'zod';
 import { PERMISSIONS, ROLES, createEventSchema } from '@yrc/shared';
 import {
@@ -8,10 +9,12 @@ import {
   requireAuth,
   requirePermission,
 } from '../middleware/auth.js';
-import { memoryUpload, persistVerifiedUpload } from '../middleware/upload.js';
+import { randomUUID } from 'node:crypto';
+import { memoryUpload, verifyUploadedFile } from '../middleware/upload.js';
 import { recordAuditLog } from '../utils/audit.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 import type { DbClient } from '../db/client.js';
+import { StorageUnavailableError } from '../services/storage.service.js';
 
 export const eventsRouter = Router();
 
@@ -404,7 +407,8 @@ eventsRouter.get(
         [eventId],
       ),
       req.db.query(
-        `SELECT u.id, u.full_name, u.email FROM event_coordinators ec JOIN users u ON u.id = ec.user_id WHERE ec.event_id = $1`,
+        `SELECT ec.id AS assignment_id, u.id, u.full_name, u.email
+         FROM event_coordinators ec LEFT JOIN users u ON u.id = ec.user_id WHERE ec.event_id = $1`,
         [eventId],
       ),
       req.db.query(
@@ -429,6 +433,7 @@ eventsRouter.get(
       req.db.query(
         `SELECT id, original_name, mime_type, size_bytes, created_at
          FROM uploaded_files WHERE entity_type = 'event_documentation' AND entity_id = $1
+           AND (storage_status IS NULL OR storage_status = 'READY')
          ORDER BY created_at DESC`,
         [eventId],
       ),
@@ -706,23 +711,96 @@ eventsRouter.post(
     const eventId = z.string().uuid().parse(req.params.id);
     if (!req.file) throw new AppError(400, 'FILE_REQUIRED', 'Please attach a PDF or image file.');
 
-    const stored = persistVerifiedUpload(req.file, 'events');
-    const fileRow = await req.db.query(
-      `INSERT INTO uploaded_files (
-         original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, entity_id, uploaded_by
-       ) VALUES ($1, $2, $3, $4, $5, 'event_documentation', $6, $7)
-       RETURNING id, original_name, mime_type, size_bytes, created_at`,
-      [
-        req.file.originalname,
-        stored.storedName,
-        req.file.mimetype,
-        req.file.size,
-        stored.storagePath,
-        eventId,
-        req.authUser!.id,
-      ],
+    const eventResult = await req.db.query<{ department_id: string | null }>(
+      'SELECT department_id FROM events WHERE id = $1', [eventId],
     );
+    const event = eventResult.rows[0];
+    if (!event) throw new AppError(404, 'NOT_FOUND', 'Event not found.');
+    if (!isSuperAdmin(req.authUser!) && event.department_id !== null) {
+      const departments = await req.db.query<{ department_id: string }>(
+        'SELECT department_id FROM event_departments WHERE event_id = $1', [eventId],
+      );
+      const allowed = new Set(departments.rows.map((row) => row.department_id));
+      allowed.add(event.department_id);
+      if (!req.authUser!.departmentIds.some((departmentId) => allowed.has(departmentId))) {
+        throw new AppError(403, 'DEPARTMENT_ISOLATION_VIOLATION', 'Access denied: event belongs to another department.');
+      }
+    }
 
-    res.status(201).json({ success: true, data: fileRow.rows[0] });
+    const sha256 = verifyUploadedFile(req.file);
+    const key = `events/${randomUUID()}`;
+    const storedName = `${randomUUID()}${path.extname(req.file.originalname).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) || '.bin'}`;
+    try {
+      await req.storageService.assertAvailable();
+    } catch (error) {
+      if (error instanceof StorageUnavailableError) {
+        throw new AppError(503, 'FILE_STORAGE_UNAVAILABLE', 'File storage is not configured or is not private. Contact the system administrator.');
+      }
+      throw new AppError(503, 'FILE_STORAGE_UNAVAILABLE', 'File storage is unavailable. Contact the system administrator.');
+    }
+    const fileRow = await req.db.withTransaction(async (tx) => {
+      const owner = await tx.query<{ status: string }>(
+        'SELECT status FROM users WHERE id = $1 FOR UPDATE', [req.authUser!.id],
+      );
+      if (!owner.rows[0] || owner.rows[0].status !== 'ACTIVE') {
+        throw new AppError(409, 'UPLOAD_ACCOUNT_INVALIDATED', 'Your account became unavailable before the upload could be recorded.');
+      }
+      const pendingDeletion = await tx.query<{ exists: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM account_deletion_jobs WHERE target_user_id = $1 AND status = 'CLEANUP_PENDING') AS exists`,
+        [req.authUser!.id],
+      );
+      if (pendingDeletion.rows[0]?.exists) {
+        throw new AppError(409, 'UPLOAD_ACCOUNT_INVALIDATED', 'Uploads are blocked while account deletion is pending.');
+      }
+      return tx.query(
+        `INSERT INTO uploaded_files (
+           original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, entity_id, uploaded_by,
+           storage_provider, storage_key, sha256, storage_status
+         ) VALUES ($1, $2, $3, $4, $5, 'event_documentation', $6, $7, $8, $9, $10, 'PENDING')
+         RETURNING id, original_name, mime_type, size_bytes, created_at`,
+        [
+          req.file!.originalname, storedName, req.file!.mimetype, req.file!.size,
+          `object://${req.storageService.provider}/${key}`, eventId, req.authUser!.id,
+          req.storageService.provider, key, sha256,
+        ],
+      );
+    });
+
+    try {
+      await req.db.withTransaction(async (tx) => {
+        // This lock serializes the metadata row with deletion's manifest claim.
+        // Deletion also locks and invalidates the owner before it claims files,
+        // so it cannot remove bytes while this write transaction is active.
+        await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [fileRow.rows[0].id]);
+        const owner = await tx.query<{ status: string }>(
+          'SELECT status FROM users WHERE id = $1 FOR SHARE', [req.authUser!.id],
+        );
+        const pendingDeletion = await tx.query<{ exists: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM account_deletion_jobs WHERE target_user_id = $1 AND status = 'CLEANUP_PENDING') AS exists`,
+          [req.authUser!.id],
+        );
+        if (!owner.rows[0] || owner.rows[0].status !== 'ACTIVE' || pendingDeletion.rows[0]?.exists) {
+          throw new AppError(409, 'UPLOAD_ACCOUNT_INVALIDATED', 'Account deletion began before the file could be stored.');
+        }
+        await req.storageService.put(key, req.file!.buffer, req.file!.mimetype, sha256);
+        const storedBytes = await req.storageService.get(key);
+        if (storedBytes.length !== req.file!.size || verifyUploadedFile({ ...req.file!, buffer: storedBytes } as Express.Multer.File) !== sha256) {
+          throw new AppError(503, 'FILE_STORAGE_VERIFICATION_FAILED', 'Stored upload did not pass integrity verification.');
+        }
+        await tx.query('UPDATE uploaded_files SET storage_status = \'READY\' WHERE id = $1', [fileRow.rows[0].id]);
+      });
+    } catch (error) {
+      await req.db.query('UPDATE uploaded_files SET storage_status = \'FAILED\' WHERE id = $1', [fileRow.rows[0].id]).catch(() => undefined);
+      if (error instanceof AppError && error.code === 'UPLOAD_ACCOUNT_INVALIDATED') throw error;
+      if (error instanceof StorageUnavailableError) {
+        throw new AppError(503, 'FILE_STORAGE_UNAVAILABLE', 'File storage is not configured. Contact the system administrator.');
+      }
+      if (!(error instanceof AppError)) {
+        throw new AppError(503, 'FILE_STORAGE_WRITE_FAILED', 'The file could not be stored and verified.');
+      }
+      throw error;
+    }
+
+    res.status(201).json({ success: true, data: { ...fileRow.rows[0], storage_status: 'READY' } });
   }),
 );

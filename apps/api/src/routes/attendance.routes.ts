@@ -408,7 +408,7 @@ attendanceRouter.get(
        JOIN batch_semesters bs ON bs.id = ar.batch_semester_id
        JOIN academic_batches ab ON ab.id = bs.batch_id
        JOIN semesters s ON s.id = bs.semester_id
-       JOIN users marker ON marker.id = ar.marked_by
+       LEFT JOIN users marker ON marker.id = ar.marked_by
        ${whereSql}
        ORDER BY ar.marked_at DESC`,
       params,
