@@ -4,7 +4,7 @@ import { motion } from 'framer-motion';
 import { ShieldAlert, UserPlus } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, api } from '../lib/api';
-import { AmbientBackground, YrcLogo, btnPrimaryCls, inputCls } from '../components/ui/GlassUI';
+import { YrcLogo, btnPrimaryCls, inputCls } from '../components/ui/GlassUI';
 import { DepartmentPicker } from '../components/ui/DepartmentPicker';
 import { SearchablePicker } from '../components/ui/SearchablePicker';
 import { KJU_COURSES } from '../data/kjuCourses';
@@ -89,13 +89,17 @@ export function RegisterPage() {
   const inferredBatch = inferBatch(form.registrationNumber.trim().toUpperCase());
 
   return (
-    <div className="auth-stage min-h-screen flex items-center justify-center p-4 py-10">
-      <AmbientBackground />
+    <main className="relative min-h-screen overflow-hidden bg-[#08090c] px-4 py-8 text-white sm:px-8">
+      <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.76)_0%,rgba(7,8,11,.68)_48%,rgba(7,8,11,.66)_100%),url('/branding/building.jpg')] bg-cover bg-[center_58%]" />
+      <div aria-hidden="true" className="pointer-events-none absolute -left-20 top-12 h-36 w-72 -rotate-12 border-y border-rose-500/30 bg-rose-600/[.06]" />
+      <div className="relative mx-auto grid max-w-[1500px] items-start gap-8 lg:grid-cols-[.8fr_1.2fr] lg:gap-14">
+      <section className="hidden max-w-xl py-12 lg:block"><div className="flex items-center gap-4"><YrcLogo size={58}/><div className="border-l border-white/20 pl-4"><p className="text-xs font-semibold uppercase tracking-[.22em] text-rose-300">YRC SYS 2.0</p><p className="mt-1 text-sm font-semibold">Youth Red Cross</p></div></div><p className="mt-8 text-xs uppercase tracking-[.2em] text-zinc-300">Kristu Jayanti University</p><h1 className="mt-5 font-display text-5xl font-bold leading-tight">Together for a kinder, healthier and more compassionate world.</h1><p className="mt-5 max-w-md text-sm leading-7 text-zinc-300">A community of students and volunteers serving with care, courage and purpose.</p></section>
       <motion.div
         initial={{ opacity: 0, y: 14 }}
         animate={{ opacity: 1, y: 0 }}
-        className="auth-card w-full max-w-4xl glass-mirror rounded-3xl p-5 sm:p-7 lg:p-9"
+        className="auth-card w-full max-w-4xl rounded-3xl border border-white/10 bg-[#111216]/90 p-5 shadow-2xl backdrop-blur-xl sm:p-7 lg:p-9"
       >
+        <div className="mb-6 grid grid-cols-2 border-b border-white/10 text-center"><Link to="/login" className="border-b-2 border-transparent px-4 pb-3 text-sm text-zinc-400 transition hover:text-white">Login</Link><span aria-current="page" className="border-b-2 border-[#E31837] px-4 pb-3 text-sm font-semibold text-white">Register</span></div>
         <div className="mb-7 flex min-w-0 items-center gap-3 sm:gap-4">
           <YrcLogo size={48} className="self-center" />
           <div className="min-w-0 border-l border-white/10 pl-3 sm:pl-4">
@@ -107,6 +111,9 @@ export function RegisterPage() {
             </h1>
           </div>
         </div>
+        <p className="mb-6 max-w-xl text-sm leading-6 text-zinc-300 lg:hidden">
+          Together for a kinder, healthier and more compassionate world.
+        </p>
 
         {!options ? (
           <div role="status" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-100">
@@ -319,6 +326,7 @@ export function RegisterPage() {
           <Link to="/login" className="font-semibold text-[#FB7185] hover:underline">Already a volunteer? Sign in</Link>
         </div>}
       </motion.div>
-    </div>
+      </div>
+    </main>
   );
 }

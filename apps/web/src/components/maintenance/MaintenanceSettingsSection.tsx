@@ -57,6 +57,7 @@ export function MaintenanceSettingsSection({
   const [expectedReturnLocal, setExpectedReturnLocal] = useState('');
 
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewDevice, setPreviewDevice] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [confirmMode, setConfirmMode] = useState<'enable' | 'disable' | null>(null);
   const [confirmChecked, setConfirmChecked] = useState(false);
 
@@ -463,16 +464,19 @@ export function MaintenanceSettingsSection({
           role="dialog"
           aria-modal="true"
           aria-label="Maintenance Mode Live Preview"
-          className="fixed inset-0 z-50 overflow-y-auto bg-[#07080C]"
+          className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#080808]"
         >
-          <MaintenanceExperience
-            headline={headline}
-            description={description}
-            footer={footer}
-            expectedReturnAt={fromDateTimeLocalValue(expectedReturnLocal)}
-            isPreview
-            onClosePreview={() => setPreviewOpen(false)}
-          />
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#121212] px-4 py-3 sm:px-6">
+            <div><p className="text-sm font-semibold text-white">Public page preview</p><p className="text-xs text-zinc-400">Preview only · changes are not saved until you choose Save Changes.</p></div>
+            <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-black/30 p-1" aria-label="Preview size">
+              {(['desktop', 'tablet', 'mobile'] as const).map((device) => <button key={device} type="button" aria-pressed={previewDevice === device} onClick={() => setPreviewDevice(device)} className={`rounded-lg px-3 py-1.5 text-xs capitalize ${previewDevice === device ? 'bg-rose-700 text-white' : 'text-zinc-400 hover:text-white'}`}>{device}</button>)}
+            </div>
+          </div>
+          <div className="flex min-h-0 flex-1 justify-center overflow-auto bg-[#050505] p-2 sm:p-5">
+            <div className={`min-h-full overflow-hidden border border-white/15 bg-[#080808] shadow-2xl transition-[width,border-radius] duration-300 ${previewDevice === 'desktop' ? 'w-full rounded-none' : previewDevice === 'tablet' ? 'w-[820px] max-w-full rounded-2xl' : 'w-[390px] max-w-full rounded-2xl'}`}>
+              <MaintenanceExperience headline={headline} description={description} footer={footer} expectedReturnAt={fromDateTimeLocalValue(expectedReturnLocal)} isPreview previewDevice={previewDevice} onClosePreview={() => setPreviewOpen(false)} />
+            </div>
+          </div>
         </div>
       )}
     </GlassCard>
