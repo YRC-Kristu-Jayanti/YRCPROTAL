@@ -2086,6 +2086,216 @@ describe('YRC SYS 2.0 — Kristu Jayanti University (KJU) End-to-End Backend Sui
 
   });
 
+  it('8b2a. Permanent deletion removes owned legacy certificates and preserves only shared certificate files', async () => {
+    const stamp = Date.now();
+    const certificateBatchSemester = await db.query<{ id: string }>(
+      'SELECT id FROM batch_semesters WHERE batch_id = $1 AND semester_id = $2 LIMIT 1',
+      [batch2026Id, sem1Id],
+    );
+    const volunteerRole = await db.query<{ id: string }>("SELECT id FROM roles WHERE code = 'VOLUNTEER'");
+    const deletedUser = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ($1, 'test-hash', 'Certificate Cleanup Fixture', $2) RETURNING id`,
+      [`certificate-delete-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    const deletedVolunteer = await db.query<{ id: string }>(
+      `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
+       VALUES ($1, 'Certificate Cleanup Fixture', $2, $3, 'BCA', $4, $5, $6, '9000000111', $7) RETURNING id`,
+      [deletedUser.rows[0].id, `CERTDEL${stamp}`, csDeptId, batch2026Id, sem1Id, `certificate-delete-${stamp}@example.test`, `certificate-delete-qr-${stamp}`],
+    );
+    const otherUser = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ($1, 'test-hash', 'Other Certificate Owner', $2) RETURNING id`,
+      [`certificate-other-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    const otherVolunteer = await db.query<{ id: string }>(
+      `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
+       VALUES ($1, 'Other Certificate Owner', $2, $3, 'BCA', $4, $5, $6, '9000000112', $7) RETURNING id`,
+      [otherUser.rows[0].id, `CERTOTHER${stamp}`, csDeptId, batch2026Id, sem1Id, `certificate-other-${stamp}@example.test`, `certificate-other-qr-${stamp}`],
+    );
+    const addCertificateFile = async (label: string, volunteerIds: Array<string | null>) => {
+      const bytes = Buffer.from(`disposable ${label} certificate bytes`);
+      const key = `events/${randomUUID()}`;
+      const digest = sha256Hex(bytes);
+      await deletionStorageService.put(key, bytes, 'application/octet-stream', digest);
+      const file = await db.query<{ id: string }>(
+        `INSERT INTO uploaded_files (original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by, storage_provider, storage_key, sha256, storage_status)
+         VALUES ($1, $2, 'application/octet-stream', $3, $4, 'certificate', $5, 'local', $6, $7, 'READY') RETURNING id`,
+        [`${label}.bin`, `${randomUUID()}.bin`, bytes.length, `object://local/${key}`, deletedUser.rows[0].id, key, digest],
+      );
+      const certificates: Array<{ id: string }> = [];
+      for (const volunteerId of volunteerIds) {
+        const certificate = await db.query<{ id: string }>(
+          `INSERT INTO certificates (volunteer_id, batch_semester_id, title, file_id, file_url)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [volunteerId, certificateBatchSemester.rows[0].id, label, file.rows[0].id, `object://local/${key}`],
+        );
+        certificates.push(certificate.rows[0]);
+      }
+      return { fileId: file.rows[0].id, key, bytes, certificates };
+    };
+    const ownedCertificate = await addCertificateFile('owned-certificate', [deletedVolunteer.rows[0].id]);
+    const sharedCertificate = await addCertificateFile('shared-certificate', [deletedVolunteer.rows[0].id, otherVolunteer.rows[0].id]);
+    const unassignedCertificate = await addCertificateFile('unassigned-certificate', [null]);
+    const notice = await db.query<{ volunteer_id: string }>(
+      `INSERT INTO volunteer_department_migration_notices (volunteer_id, previous_department_code, previous_department_name)
+       VALUES ($1, 'OLD', 'Old Department') RETURNING volunteer_id`,
+      [deletedVolunteer.rows[0].id],
+    );
+    const otherApplication = await db.query<{ id: string }>(
+      `INSERT INTO volunteer_applications (
+         full_name, date_of_birth, gender, registration_number, department_id, course, batch_id,
+         batch_semester_id, email, mobile_number, password_hash, status, volunteer_id
+       ) VALUES ('Other Volunteer Applicant', '2004-01-02', 'FEMALE', $1, $2, 'BCA', $3, $4, $5, '9000000113', 'test-hash', 'APPROVED', $6)
+       RETURNING id`,
+      [`APP-CERT-${stamp}`, csDeptId, batch2026Id, certificateBatchSemester.rows[0].id, `other-app-${stamp}@example.test`, otherVolunteer.rows[0].id],
+    );
+    const actedHistory = await db.query<{ id: string }>(
+      `INSERT INTO volunteer_application_history (application_id, actor_user_id, action, note)
+       VALUES ($1, $2, 'APPROVED', 'Actor history must be removed') RETURNING id`,
+      [otherApplication.rows[0].id, deletedUser.rows[0].id],
+    );
+
+    const deletion = await client.delete(`/api/v1/users/${deletedUser.rows[0].id}`, superAdminToken);
+    expect(deletion.status, JSON.stringify(deletion.body)).toBe(200);
+    expect((await db.query('SELECT id FROM certificates WHERE id = $1 OR id = $2', [
+      ownedCertificate.certificates[0].id, sharedCertificate.certificates[0].id,
+    ])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM certificates WHERE id = $1 AND volunteer_id = $2', [
+      sharedCertificate.certificates[1].id, otherVolunteer.rows[0].id,
+    ])).rows).toHaveLength(1);
+    expect((await db.query('SELECT id FROM certificates WHERE id = $1 AND volunteer_id IS NULL', [
+      unassignedCertificate.certificates[0].id,
+    ])).rows).toHaveLength(1);
+    expect((await db.query('SELECT volunteer_id FROM volunteer_department_migration_notices WHERE volunteer_id = $1', [
+      notice.rows[0].volunteer_id,
+    ])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM volunteer_application_history WHERE id = $1', [actedHistory.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM volunteer_applications WHERE id = $1', [otherApplication.rows[0].id])).rows).toHaveLength(1);
+    expect((await db.query('SELECT id FROM volunteers WHERE id = $1', [otherVolunteer.rows[0].id])).rows).toHaveLength(1);
+
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id = $1', [ownedCertificate.fileId])).rows).toHaveLength(0);
+    await expect(deletionStorageService.get(ownedCertificate.key)).rejects.toThrow();
+    for (const shared of [sharedCertificate, unassignedCertificate]) {
+      expect((await db.query('SELECT uploaded_by FROM uploaded_files WHERE id = $1', [shared.fileId])).rows[0].uploaded_by).toBeNull();
+      expect(await deletionStorageService.get(shared.key)).toEqual(shared.bytes);
+      expect((await db.query<{ disposition: string; state: string; preserve_reason: string }>(
+        'SELECT disposition, state, preserve_reason FROM account_deletion_file_manifest WHERE job_id = $1 AND file_id = $2',
+        [deletion.body.data.operationId, shared.fileId],
+      )).rows[0]).toEqual({ disposition: 'PRESERVE', state: 'PRESERVED', preserve_reason: 'SHARED_CERTIFICATE_REFERENCE' });
+    }
+    expect((await db.query<{ disposition: string; state: string }>(
+      'SELECT disposition, state FROM account_deletion_file_manifest WHERE job_id = $1 AND file_id = $2',
+      [deletion.body.data.operationId, ownedCertificate.fileId],
+    )).rows[0]).toEqual({ disposition: 'DELETE', state: 'DELETED' });
+  });
+
+  it('8b2b. Late deletion manifests preserve certificate files still referenced by another volunteer', async () => {
+    const stamp = Date.now();
+    const certificateBatchSemester = await db.query<{ id: string }>(
+      'SELECT id FROM batch_semesters WHERE batch_id = $1 AND semester_id = $2 LIMIT 1',
+      [batch2026Id, sem1Id],
+    );
+    const volunteerRole = await db.query<{ id: string }>("SELECT id FROM roles WHERE code = 'VOLUNTEER'");
+    const deletedUser = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ($1, 'test-hash', 'Late Certificate Cleanup Fixture', $2) RETURNING id`,
+      [`late-certificate-delete-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    const deletedVolunteer = await db.query<{ id: string }>(
+      `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
+       VALUES ($1, 'Late Certificate Cleanup Fixture', $2, $3, 'BCA', $4, $5, $6, '9000000114', $7) RETURNING id`,
+      [deletedUser.rows[0].id, `LATECERT${stamp}`, csDeptId, batch2026Id, sem1Id, `late-certificate-delete-${stamp}@example.test`, `late-certificate-delete-qr-${stamp}`],
+    );
+    const otherUser = await db.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, full_name, role_id)
+       VALUES ($1, 'test-hash', 'Late Other Certificate Owner', $2) RETURNING id`,
+      [`late-certificate-other-${stamp}@example.test`, volunteerRole.rows[0].id],
+    );
+    const otherVolunteer = await db.query<{ id: string }>(
+      `INSERT INTO volunteers (user_id, full_name, registration_number, department_id, course, batch_id, current_semester_id, email, mobile_number, qr_token)
+       VALUES ($1, 'Late Other Certificate Owner', $2, $3, 'BCA', $4, $5, $6, '9000000115', $7) RETURNING id`,
+      [otherUser.rows[0].id, `LATEOTHER${stamp}`, csDeptId, batch2026Id, sem1Id, `late-certificate-other-${stamp}@example.test`, `late-certificate-other-qr-${stamp}`],
+    );
+    const addCertificateFile = async (label: string, volunteerIds: string[]) => {
+      const bytes = Buffer.from(`disposable late ${label} certificate bytes`);
+      const key = `events/${randomUUID()}`;
+      const digest = sha256Hex(bytes);
+      await deletionStorageService.put(key, bytes, 'application/octet-stream', digest);
+      const file = await db.query<{ id: string }>(
+        `INSERT INTO uploaded_files (original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by, storage_provider, storage_key, sha256, storage_status)
+         VALUES ($1, $2, 'application/octet-stream', $3, $4, 'certificate', $5, 'local', $6, $7, 'READY') RETURNING id`,
+        [`late-${label}.bin`, `${randomUUID()}.bin`, bytes.length, `object://local/${key}`, deletedUser.rows[0].id, key, digest],
+      );
+      const certificates: Array<{ id: string }> = [];
+      for (const volunteerId of volunteerIds) {
+        const certificate = await db.query<{ id: string }>(
+          `INSERT INTO certificates (volunteer_id, batch_semester_id, title, file_id, file_url)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [volunteerId, certificateBatchSemester.rows[0].id, `Late ${label}`, file.rows[0].id, `object://local/${key}`],
+        );
+        certificates.push(certificate.rows[0]);
+      }
+      return { fileId: file.rows[0].id, key, bytes, certificates };
+    };
+    const triggerBytes = Buffer.from('initial file starts account cleanup');
+    const triggerKey = `events/${randomUUID()}`;
+    await deletionStorageService.put(triggerKey, triggerBytes, 'application/octet-stream', sha256Hex(triggerBytes));
+    const triggerFile = await db.query<{ id: string }>(
+      `INSERT INTO uploaded_files (original_name, stored_name, mime_type, size_bytes, storage_path, entity_type, uploaded_by, storage_provider, storage_key, sha256, storage_status)
+       VALUES ('late-manifest-trigger.bin', $1, 'application/octet-stream', $2, $3, 'private_upload', $4, 'local', $5, $6, 'READY') RETURNING id`,
+      [`${randomUUID()}.bin`, triggerBytes.length, `object://local/${triggerKey}`, deletedUser.rows[0].id, triggerKey, sha256Hex(triggerBytes)],
+    );
+
+    let injected = false;
+    let ownedLateFile: Awaited<ReturnType<typeof addCertificateFile>>;
+    let sharedLateFile: Awaited<ReturnType<typeof addCertificateFile>>;
+    const originalDelete = deletionStorageService.delete.bind(deletionStorageService);
+    deletionStorageService.delete = async (key) => {
+      await originalDelete(key);
+      if (key === triggerKey && !injected) {
+        injected = true;
+        ownedLateFile = await addCertificateFile('owned-only', [deletedVolunteer.rows[0].id]);
+        sharedLateFile = await addCertificateFile('shared', [deletedVolunteer.rows[0].id, otherVolunteer.rows[0].id]);
+      }
+    };
+    let firstDeletion;
+    try {
+      firstDeletion = await client.delete(`/api/v1/users/${deletedUser.rows[0].id}`, superAdminToken);
+    } finally {
+      deletionStorageService.delete = originalDelete;
+    }
+    expect(injected).toBe(true);
+    expect(firstDeletion.status, JSON.stringify(firstDeletion.body)).toBe(503);
+    expect(firstDeletion.body.error.code).toBe('USER_DELETION_PENDING');
+    const deletionJob = await db.query<{ id: string }>(
+      'SELECT id FROM account_deletion_jobs WHERE target_user_id = $1',
+      [deletedUser.rows[0].id],
+    );
+    expect(deletionJob.rows).toHaveLength(1);
+    expect((await db.query<{ disposition: string; state: string }>(
+      'SELECT disposition, state FROM account_deletion_file_manifest WHERE job_id = $1 AND file_id = $2',
+      [deletionJob.rows[0].id, ownedLateFile!.fileId],
+    )).rows[0]).toEqual({ disposition: 'DELETE', state: 'PENDING' });
+    expect((await db.query<{ disposition: string; state: string; preserve_reason: string }>(
+      'SELECT disposition, state, preserve_reason FROM account_deletion_file_manifest WHERE job_id = $1 AND file_id = $2',
+      [deletionJob.rows[0].id, sharedLateFile!.fileId],
+    )).rows[0]).toEqual({ disposition: 'PRESERVE', state: 'PRESERVED', preserve_reason: 'SHARED_CERTIFICATE_REFERENCE' });
+
+    const retried = await client.delete(`/api/v1/users/${deletedUser.rows[0].id}`, superAdminToken);
+    expect(retried.status, JSON.stringify(retried.body)).toBe(200);
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id = $1', [triggerFile.rows[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id = $1', [ownedLateFile!.fileId])).rows).toHaveLength(0);
+    await expect(deletionStorageService.get(ownedLateFile!.key)).rejects.toThrow();
+    expect((await db.query('SELECT uploaded_by FROM uploaded_files WHERE id = $1', [sharedLateFile!.fileId])).rows[0].uploaded_by).toBeNull();
+    expect(await deletionStorageService.get(sharedLateFile!.key)).toEqual(sharedLateFile!.bytes);
+    expect((await db.query('SELECT id FROM certificates WHERE id = $1', [ownedLateFile!.certificates[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM certificates WHERE id = $1', [sharedLateFile!.certificates[0].id])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM certificates WHERE id = $1 AND volunteer_id = $2', [
+      sharedLateFile!.certificates[1].id, otherVolunteer.rows[0].id,
+    ])).rows).toHaveLength(1);
+  });
+
   it('8b3. Staff role deletion revokes department assignments and detaches coordinator history', async () => {
     const stamp = Date.now();
     const event = await db.query<{ id: string }>('SELECT id FROM events ORDER BY event_date LIMIT 1');

@@ -584,20 +584,32 @@ usersRouter.delete(
           [target.id, req.authUser!.id, requestedOperationId ?? null],
         )).rows[0].id;
 
-        // Manifest every uploaded file attributed to the account. Event documents
-        // and rows still referenced by legacy institutional relations are retained.
+        // Keep shared event documentation and certificate files still used by
+        // another volunteer or not assigned to a volunteer.
         await tx.query(
           `INSERT INTO account_deletion_file_manifest
              (job_id, file_id, storage_provider, storage_key, storage_path, disposition, state, preserve_reason)
            SELECT $2::uuid, f.id, f.storage_provider, f.storage_key, f.storage_path,
                   CASE WHEN f.entity_type = 'event_documentation' AND f.storage_status = 'READY' THEN 'PRESERVE'
-                       WHEN EXISTS (SELECT 1 FROM certificates c WHERE c.file_id = f.id) THEN 'PRESERVE'
+                       WHEN EXISTS (
+                         SELECT 1 FROM certificates c
+                         LEFT JOIN volunteers certificate_owner ON certificate_owner.id = c.volunteer_id
+                         WHERE c.file_id = f.id AND certificate_owner.user_id IS DISTINCT FROM $1
+                       ) THEN 'PRESERVE'
                        ELSE 'DELETE' END,
                   CASE WHEN (f.entity_type = 'event_documentation' AND f.storage_status = 'READY')
-                         OR EXISTS (SELECT 1 FROM certificates c WHERE c.file_id = f.id)
+                         OR EXISTS (
+                           SELECT 1 FROM certificates c
+                           LEFT JOIN volunteers certificate_owner ON certificate_owner.id = c.volunteer_id
+                           WHERE c.file_id = f.id AND certificate_owner.user_id IS DISTINCT FROM $1
+                         )
                        THEN 'PRESERVED' ELSE 'PENDING' END,
                   CASE WHEN f.entity_type = 'event_documentation' AND f.storage_status = 'READY' THEN 'SHARED_EVENT_DOCUMENT'
-                       WHEN EXISTS (SELECT 1 FROM certificates c WHERE c.file_id = f.id) THEN 'LEGACY_INSTITUTIONAL_REFERENCE'
+                       WHEN EXISTS (
+                         SELECT 1 FROM certificates c
+                         LEFT JOIN volunteers certificate_owner ON certificate_owner.id = c.volunteer_id
+                         WHERE c.file_id = f.id AND certificate_owner.user_id IS DISTINCT FROM $1
+                       ) THEN 'SHARED_CERTIFICATE_REFERENCE'
                        ELSE NULL END
            FROM uploaded_files f WHERE f.uploaded_by = $1
            ON CONFLICT (job_id, file_id) DO NOTHING`, [target.id, jobId],
@@ -773,13 +785,25 @@ usersRouter.delete(
            (job_id, file_id, storage_provider, storage_key, storage_path, disposition, state, preserve_reason)
          SELECT $2::uuid, f.id, f.storage_provider, f.storage_key, f.storage_path,
                 CASE WHEN f.entity_type = 'event_documentation' AND f.storage_status = 'READY' THEN 'PRESERVE'
-                     WHEN EXISTS (SELECT 1 FROM certificates c WHERE c.file_id = f.id) THEN 'PRESERVE'
+                     WHEN EXISTS (
+                       SELECT 1 FROM certificates c
+                       LEFT JOIN volunteers certificate_owner ON certificate_owner.id = c.volunteer_id
+                       WHERE c.file_id = f.id AND certificate_owner.user_id IS DISTINCT FROM $1
+                     ) THEN 'PRESERVE'
                      ELSE 'DELETE' END,
                 CASE WHEN (f.entity_type = 'event_documentation' AND f.storage_status = 'READY')
-                       OR EXISTS (SELECT 1 FROM certificates c WHERE c.file_id = f.id)
+                       OR EXISTS (
+                         SELECT 1 FROM certificates c
+                         LEFT JOIN volunteers certificate_owner ON certificate_owner.id = c.volunteer_id
+                         WHERE c.file_id = f.id AND certificate_owner.user_id IS DISTINCT FROM $1
+                       )
                      THEN 'PRESERVED' ELSE 'PENDING' END,
                 CASE WHEN f.entity_type = 'event_documentation' AND f.storage_status = 'READY' THEN 'SHARED_EVENT_DOCUMENT'
-                     WHEN EXISTS (SELECT 1 FROM certificates c WHERE c.file_id = f.id) THEN 'LEGACY_INSTITUTIONAL_REFERENCE'
+                     WHEN EXISTS (
+                       SELECT 1 FROM certificates c
+                       LEFT JOIN volunteers certificate_owner ON certificate_owner.id = c.volunteer_id
+                       WHERE c.file_id = f.id AND certificate_owner.user_id IS DISTINCT FROM $1
+                     ) THEN 'SHARED_CERTIFICATE_REFERENCE'
                      ELSE NULL END
          FROM uploaded_files f
          WHERE f.uploaded_by = $1 AND NOT EXISTS (
@@ -807,6 +831,8 @@ usersRouter.delete(
         await tx.query('DELETE FROM event_participants WHERE volunteer_id = $1', [id]);
         await tx.query('DELETE FROM eligibility_records WHERE volunteer_id = $1', [id]);
         await tx.query('DELETE FROM academic_enrollments WHERE volunteer_id = $1', [id]);
+        await tx.query('DELETE FROM certificates WHERE volunteer_id = $1', [id]);
+        await tx.query('DELETE FROM volunteer_department_migration_notices WHERE volunteer_id = $1', [id]);
         await tx.query('DELETE FROM audit_logs WHERE entity_type = \'volunteer\' AND entity_id = $1', [id]);
         await tx.query('DELETE FROM volunteers WHERE id = $1', [id]);
       } else {
@@ -815,6 +841,7 @@ usersRouter.delete(
           [target.rows[0].email],
         );
       }
+      await tx.query('DELETE FROM volunteer_application_history WHERE actor_user_id = $1', [userId]);
       await tx.query('DELETE FROM audit_logs WHERE entity_type = \'user\' AND entity_id = $1', [userId]);
       await tx.query('DELETE FROM audit_logs WHERE actor_user_id = $1', [userId]);
       await tx.query('UPDATE department_convenors SET user_id = NULL WHERE user_id = $1', [userId]);

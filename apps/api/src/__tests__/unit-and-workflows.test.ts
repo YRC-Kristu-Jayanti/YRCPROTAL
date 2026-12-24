@@ -709,10 +709,9 @@ describe('YRC SYS 2.0 — Security Unit Tests, Role Matrix & Configurable Eligib
        FROM certificates c JOIN uploaded_files uf ON uf.id = c.file_id WHERE c.id = $1`,
       [certificate.rows[0].id],
     );
-    expect(removed.rows).toEqual([{ volunteer_id: null, file_id: certificateFile.rows[0].id, file_url: 'legacy-reference-preserved', uploaded_by: null }]);
+    expect(removed.rows).toEqual([]);
+    expect((await db.query('SELECT id FROM uploaded_files WHERE id = $1', [certificateFile.rows[0].id])).rows).toHaveLength(0);
     expect((await db.query('SELECT id FROM volunteers WHERE id = $1', [certificateOwner.volunteerId])).rows).toHaveLength(0);
-    // This is only a legacy file reference, not a current certificate route.
-    // Verify the physical object remains intact without implying a new retrieval API.
-    expect(await storageService.get(certificateKey)).toEqual(certificateBytes);
+    await expect(storageService.get(certificateKey)).rejects.toThrow();
   });
 });
