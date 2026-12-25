@@ -91,7 +91,7 @@ export function RegisterPage() {
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-[#08090c] px-4 py-8 text-white sm:px-8">
-      <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.6)_0%,rgba(7,8,11,.48)_48%,rgba(7,8,11,.56)_100%),url('/branding/building.jpg')] bg-cover bg-[center_58%]" />
+      <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.6)_0%,rgba(7,8,11,.48)_48%,rgba(7,8,11,.56)_100%),url('/branding/University%20Building.png')] bg-cover bg-[center_58%]" />
       <CinematicAccents className="z-[1]" />
       <div className="relative z-10 mx-auto grid max-w-[1500px] items-start gap-8 lg:grid-cols-[.8fr_1.2fr] lg:gap-14">
       <section className="hidden max-w-xl py-12 lg:block"><div className="flex items-center gap-4"><YrcLogo size={58}/><div className="border-l border-white/20 pl-4"><p className="text-xs font-semibold uppercase tracking-[.22em] text-rose-300">YRC SYS 2.0</p><p className="mt-1 text-sm font-semibold">Youth Red Cross</p></div></div><p className="mt-8 text-xs uppercase tracking-[.2em] text-zinc-300">Kristu Jayanti University</p><h1 className="mt-5 font-display text-5xl font-bold leading-tight">Together for a kinder, healthier and more compassionate world.</h1><p className="mt-5 max-w-md text-sm leading-7 text-zinc-300">A community of students and volunteers serving with care, courage and purpose.</p></section>

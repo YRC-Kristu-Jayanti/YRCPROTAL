@@ -79,7 +79,7 @@ export function MaintenanceExperience({
 
       <main>
         <section className="maintenance-hero relative isolate flex min-h-[660px] items-end overflow-hidden sm:min-h-[720px] lg:min-h-[calc(100svh-80px)]">
-          <img src="/branding/building.jpg" alt="Kristu Jayanti University campus building" fetchPriority="high" className="absolute inset-0 -z-20 h-full w-full object-cover object-[center_58%]" />
+          <img src="/branding/University%20Building.png" alt="Kristu Jayanti University campus building" fetchPriority="high" className="absolute inset-0 -z-20 h-full w-full object-cover object-[center_58%]" />
           <div className="absolute inset-0 -z-10 bg-[linear-gradient(90deg,rgba(8,8,8,.72)_0%,rgba(8,8,8,.54)_42%,rgba(8,8,8,.22)_100%),linear-gradient(0deg,#080808_0%,transparent_48%,rgba(8,8,8,.26)_100%)]" />
           <div className="absolute inset-y-0 left-0 -z-10 w-[42%] bg-[#C8102E]/20 blur-[100px]" />
           <CinematicAccents className="z-10" />

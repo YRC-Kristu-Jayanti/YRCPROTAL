@@ -26,7 +26,7 @@ export function LoginPage() {
   };
 
   return <main className="relative min-h-[100svh] overflow-hidden bg-[#08090c] text-white">
-    <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.58)_0%,rgba(7,8,11,.46)_44%,rgba(7,8,11,.56)_100%),url('/branding/building.jpg')] bg-cover bg-[center_58%]" />
+    <div className="absolute inset-0 bg-[linear-gradient(110deg,rgba(7,8,11,.58)_0%,rgba(7,8,11,.46)_44%,rgba(7,8,11,.56)_100%),url('/branding/University%20Building.png')] bg-cover bg-[center_58%]" />
     <CinematicAccents className="z-[1]" />
     <nav aria-label="YRC values" className="absolute right-8 top-7 z-10 hidden items-center gap-4 text-[10px] font-medium uppercase tracking-[.25em] text-white sm:flex lg:right-16"><span>Serve</span><span className="text-[#E31837]">·</span><span>Support</span><span className="text-[#E31837]">·</span><span>Empower</span></nav>
     <div className="relative z-10 mx-auto grid min-h-[100svh] max-w-[1500px] items-center gap-10 px-5 py-8 sm:px-10 lg:grid-cols-2 lg:gap-16 lg:px-16">
